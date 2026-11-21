@@ -15,22 +15,82 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 
 ---
 
-## 1. 它做了什么
+## 1. 这个模组改变了什么
 
-| 对象 | 原来的样子 | 现在 |
+一句话：**把「一堆粒子」换成「按长度/距离/簇参数化的几何体」**，并把音爆云从「客户端自嗨」变成
+「服务端判定 + 下发」。它不新增方块、不改实体、不改伤害，只接管**视觉效果**与其触发逻辑。
+
+### 1.1 尾迹：粒子 → 条带（5 种 profile）
+
+| profile | 谁在用（默认 `drivers`） | 原来的样子 | 现在 |
+|---|---|---|---|
+| `missile` | 57 个面包导弹 / 鱼雷 / 制导炸弹 / 无人机 / 破片 | 一串烟粒子，断断续续 | 面向摄像机的柔化条带，一发弹一条，跨 5000 格不断 |
+| `rocket` | 26 个无控火箭 / 重力炸弹 / 迫击炮 | 同上 | 同上，但更短更宽（`width_start 0.55 → 4.2`） |
+| `flare` | 1 个干扰弹实体 | 原版火焰 + 模组闪光粒子 | 归属稳定的条带 + 自绘橙色四芒星 |
+| `taov_rocket` | TaoV 的火箭（`RocketTrailClientService`） | TaoV 自己的条带实现 | 同一条带系统接管（默认关，`enabled: false`） |
+| `aero` | 飞控计算机的气动尾迹方块 | 飞控的粒子 | 同一条带系统，长度改时间制，颜色/粗细跟方块 GUI |
+
+条带的三条核心规则（都在 `docs/` 里有推导）：
+
+- **按长度渐变**：头部细、40 格内长到最粗最深（`ramp_length 40` / `ramp_exponent 2`，头部透明度比例
+  `head_alpha_fraction`：气动 0.12、导弹内核 0.35），之后按长度淡出并**横向扩散**（`dissolve_spread`），
+  不再是"整条一起变淡"；
+- **超视距可见**：`render_distance` 导弹 16384 / 气动 8192 / TaoV 768，远距离还有 puff 放大（`puff_distance_scale`），
+  所以 1~2 公里外仍是一条线而不是消失；
+- **一条带子一发弹**：`one_ribbon` 把同一发弹的第二条排气隐藏（不删除），避免"两条尾迹叠成一条粗带"。
+
+### 1.2 音爆云：第三方 3000+ 粒子 → 自绘体积锥（双端）
+
+| 环节 | 原来是 | 现在是 |
 |---|---|---|
-| 导弹 / 火箭尾迹 | 一串烟雾粒子 | 面向摄像机的柔化**条带**：头部细、40 格处最粗最深、之后按长度渐变消散，超视距仍可见 |
-| 热诱弹 | 原版粒子 + 闪光 | 一条归属稳定的条带 + 自绘橙色四芒星 |
-| 气动舵面尾迹 | 飞控计算机的粒子 | 同一条带系统（长度改时间制，颜色/粗细跟方块 GUI） |
-| 音爆云 | 飞控计算机的 3000+ 粒子锥 | 自绘 **22 层同心锥壳**（14 体积 + 8 羽化）的体积云，3~5 秒一次性存在，20 Hz 闪烁残块合成 |
-| 爆炸 | 各自模组的粒子 | 反射调用 Create Big Cannons 的炮口爆炸烟云，按真实爆炸半径缩放 |
-| 参数 | 全局写死 | 每个**物理体簇**单独调（游戏内的「音爆效果调整器」物品），并可随 sable-photomancy 蓝图保存 / 放置 |
+| 触发 | 飞控计算机给"装了飞行计算机的结构"放粒子 | **所有 Sable 物理体**，超过 `speed_threshold`（默认 340 m/s = 马赫 1）即触发，连续两个快照确认、`cooldown_ticks 40` 防抖 |
+| 判定位置 | 客户端 | **服务端**（真实位姿速度），广播给同维度所有人；客户端保留 `fallback_ticks`（0.5 秒）兜底 |
+| 外观 | 飞控的粒子云 | 自绘 **22 层同心锥壳**（14 体积 + 8 羽化）、浅→深→浅的径向浓度、3D 值噪声流动（无同心环带）、锥口圆边淡出、按距离放大 |
+| 寿命 | 由粒子自己决定 | **3~5 秒一次性**（60~100 tick），超音速**不续命**；掉到音速以下 0.5 秒散完 |
+| 出现/消失 | 整团淡入淡出 | 每团一个形状种子（壳间距 / 图块 / 时间轴 ±15%）→ 每次都不一样；开局 0.6 秒 **6 块残缺锥块分 1/2/3 三波**从**锥尖向外沿**长出来，再合成整团 |
+| 远端可见 | 挂在物理体上，看不到别人的 | 服务端下发 `pose`（世界锚点 / 朝向 / 速度），客户端外推，**没有物理体也能画** |
+| 音效 | 粒子带的声音 | 仍然用飞控那一声（含驾驶舱版），只掐掉它的粒子 |
 
-另有 `/trailrework status`、`/trailrework trails`、`/trailrework sonic`、`/trailrework blast <power>` 等自检命令，
-以及一套**无需启动游戏**的无头回归测试（`tests/` + `run-tests.ps1`）。
+飞控原来那 3000+ 个云雾粒子被**拦截**（`SonicCloudParticleBlockMixin` + `SonicBoomCloudPayloadMixin`），
+只保留它那一声爆音；`fallback_ticks` 保证服务端出问题时客户端自己也能补一团。
 
-设计取舍、每一轮的改动原因与实测数字都写在 [`docs/README-trail-rework.md`](docs/README-trail-rework.md)（很长的改动日志），
-架构与「改之前必须看」的约束写在 [`docs/TRAIL_REWORK_HANDOFF.md`](docs/TRAIL_REWORK_HANDOFF.md)。
+### 1.3 爆炸：各模组的粒子 → Create Big Cannons 的炮口烟云
+
+- **12 个爆炸粒子 id + 2 条通配**（`mianbaos_modernwarfare:*explosion*` 等）被替换成 CBC 的
+  `ShellExplosionCloudParticle` + 冲击波，按**真实爆炸半径**缩放（`blast_spread 2.0` / `min_visual_radius 18` / `max_radius 220`）；
+- 远距离也能看见（`single_particle_blasts`：单粒子也算一次爆炸，靠"6 tick 内有无同流后续"区分航迹标记和爆炸）；
+- `/trailrework blast <power>` 可以在面前放一个对比大小，不用真炸。
+
+### 1.4 粒子清理：旧烟不再和条带叠在一起
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `suppression_radius` | 96 | 这个范围内、属于"有主条带"的粒子一律**只删不喂**（否则同一发弹会有两套尾迹） |
+| `cleanup_radius` | 3.5 | 条带附近的旧烟粒子被清掉（消除"起点闪烁"） |
+| `suppress_always` | true | 被接管的 profile 永远不再产生追随粒子 |
+| `suppress_particles` / `source_patterns` | 9 个 id / 4 条通配 | 明确点名要静音的粒子（含颜色变体通配） |
+
+### 1.5 它新增了什么
+
+- **渲染层**：`SmokeRenderType`（POSITION_COLOR + QUADS，无贴图、不写深度）+ 自己的 core shader（`TrailShaders`），
+  这样 OptiFine/Iris 不会把尾迹重定向到 `gbuffers_basic`；
+- **网络**：一条通道一个包（`action` + NBT），动作 `hello / status / spawn / keep / dismiss / profiles / probe / pose`；
+- **「音爆效果调整器」**：一个带 `custom_data{trail_rework_adjuster:1}` 的铁锭（进 `create_flight_control` 创造栏），
+  右键物理体簇打开页面，按**簇**调大小 / 前移 / 锥度 / 浓度 / 顶点，带实时预览；
+- **蓝图兼容**：上述参数随 **sable-photomancy** 蓝图保存/放置走（官方事件 API + 结构指纹兜底，UUID 变了也认得出同一机型）；
+- **命令**：`/trailrework status | trails | debug | sonic | blast <power> | adjuster`；
+- **无头测试**：`tests/` 19 个用例 + 219 条不变量（不需要启动游戏，`run-tests.ps1` 一条命令）。
+
+### 1.6 它**没有**改变什么
+
+- **不修改、不打包任何第三方 jar**：全部通过 mixin（10 个，`@Pseudo` + `require = 0`）/ 事件 / 反射调用；
+- **不新增方块或物品注册**（调整器只是一个带 NBT 的原版铁锭），不动实体、伤害、物理、合成表；
+- **不强制依赖**：没装 Sable / 飞控 / sable-photomancy / CBC 时，对应那部分自动不生效，模组本体照常加载；
+- **不改别人的 GUI 逻辑**：气动尾迹创建器的界面只**追加**控件（`AeroCreatorScreenMixin` 的 `init` TAIL），原有布局不动。
+
+设计取舍、每一轮的改动原因与实测数字都写在 [`docs/README-trail-rework.md`](docs/README-trail-rework.md)（47 节的改动日志），
+架构与「改之前必须看」的约束写在 [`docs/TRAIL_REWORK_HANDOFF.md`](docs/TRAIL_REWORK_HANDOFF.md)，
+还没解决的问题写在 [第 10 节](#10-已知问题未解决)。
 
 ## 2. 环境要求
 
@@ -93,9 +153,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1 `
 | 命令 | 作用 |
 |---|---|
 | `/trailrework status` | 一行摘要：客户端口径、服务端回执（`server=<bodies=… clouds=…>`）、锥体参数、`remote=` |
-| `/trailrework trails` | 列出每条带的距离/剔除情况（`cam=` / `cull=` / `beyond256=`） |
+| `/trailrework trails` | 列出每条带的 `owner=` / 距离 / 剔除情况（`cam=` / `cull=` / `beyond256=`） |
 | `/trailrework sonic` | 在最近的物理体上手动放一次音爆 |
 | `/trailrework blast <power>` | 在面前生成一次替换后的爆炸，看大小 |
+| `/trailrework adjuster` | 直接给自己一个「音爆效果调整器」（创造模式） |
+| `/trailrework debug` | 开关逐秒计数器（匹配 / 推送 / 粒子 / 抑制），排查时用 |
 
 ## 8. 兼容性与已知限制
 

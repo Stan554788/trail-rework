@@ -1,0 +1,25 @@
+这个文件存的是 GitHub 仓库首页右上角那个 About 输入框（和 Topics）能直接粘贴的文本。
+仓库名字、描述、topics 都可以在 https://github.com/<user>/trail-rework 的 ⚙ Edit repository details 里改。
+
+# 短描述（About，≤160 字符，推荐这条）
+
+把导弹/火箭/热诱弹/气动/音爆的粒子烟雾换成柔化条带与体积锥；音爆云服务端判定、双端可见、按簇可调，零第三方 jar 修改。
+
+# 短描述（英文，About 想用英文就用这条）
+
+Particle smoke replaced with alpha-graded ribbons and a volumetric sonic-boom cone. Server-authoritative, per-cluster tunable, mixin only.
+
+# 长描述（Release / Modrinth / 贴吧等需要一段话的地方）
+
+Trail Rework 是一个 NeoForge 1.21.1 附属模组：把导弹、火箭、热诱弹、气动舵面和音爆的**粒子烟雾**，
+换成可以按长度渐变、按距离放大、按物理体簇调参的**几何体**。音爆云由服务端按真实位姿速度判定
+（所有 Sable 物理体，过马赫 1 触发），广播给同维度所有玩家，3~5 秒一次性存在、掉速 0.5 秒散完；
+外观是 22 层同心锥壳的体积雾，每团云一个形状种子，开局 0.6 秒由几块残缺锥块从锥尖向外沿长出来再合成整团。
+爆炸换成 Create Big Cannons 的炮口烟云并按真实半径缩放。所有参数都在 config/trail_rework.json 里热加载，
+另有"音爆效果调整器"物品按簇细调、随 sable-photomancy 蓝图保存放置。
+**不修改任何第三方 jar**：全部通过 mixin / 事件 / 反射调用，缺哪个前置模组就自动跳过对应那部分。
+
+# Topics（逗号分隔，粘到 GitHub 的 Topics 里）
+
+minecraft, minecraft-mod, neoforge, neoforge-mod, 1.21.1, mixin, trails, smoke, particle, sonic-boom,
+aerodynamics, sable, create-flight-control, createbigcannons, java21, rendering
