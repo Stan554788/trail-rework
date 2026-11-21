@@ -1,0 +1,59 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="trail_rework"
+version="0.14.0"
+displayName="Trail Rework"
+authors="local"
+description='''
+Double sided rework of projectile and aerodynamic smoke trails (client renders, server decides).
+Replaces particle based trails with soft alpha graded ribbons, fully configurable.
+Since 0.7.0 every Sable physics body also gets the sonic boom cloud that Create: Flight Control
+used to draw only for contraptions carrying a flight computer.
+Since 0.8.0 that cloud is drawn by trail_rework itself (an open cone on the trail render layer) and
+the original sonic particles are blocked.
+Since 0.11.0 the sound barrier cloud is computed on the SERVER and broadcast to clients (double sided mod),
+and the per-cluster settings ride inside sable-photomancy blueprints.
+Since 0.12.0 the cloud lives 3-5 s and is never extended while supersonic (it marks the Mach crossing), the
+client keeps a fallback trigger (fallback_ticks) so the cloud cannot disappear, and the server sends a probe packet that /trailrework status shows.
+Since 0.13.0 every boom gets its own shape seed (shell spacing, reveal blobs and timeline all differ) and the
+first ticks are a flicker assembly: several broken cone fragments flash in and merge into the whole cloud
+(flicker_ticks / flicker_fragments / flicker_spread / flicker_alpha / flicker_size).
+Since 0.13.1 those fragments appear in waves (1 chunk, then 2, then 3, each wave on its own side of the cone),
+so they no longer all show up at the same time.
+Since 0.13.2 every fragment is anchored at the cone tip and grows outward towards the mouth (no sideways fly-in
+any more, flicker_spread defaults to 0), and the whole cloud fills in from the tip outward as well.
+Since 0.8.4 a "sonic boom adjuster" (an iron ingot tagged with custom_data, added to the flight control
+creative tab) opens a per-cluster page where cloud size, forward offset and a live preview can be tuned.
+'''
+
+[[mixins]]
+config="trail_rework.mixins.json"
+
+[[dependencies.trail_rework]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.228,)"
+ordering="NONE"
+
+[[dependencies.trail_rework]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+ordering="NONE"
+
+# 音爆要用到这两家：Sable 提供物理体，Create: Flight Control 提供那圈云雾的客户端特效。
+# 都是软依赖 —— 缺了只是音爆不出现（Sable 缺了连检测都关掉），尾迹本身照常工作。
+[[dependencies.trail_rework]]
+modId="sable"
+type="optional"
+versionRange="[1.0.0,)"
+ordering="NONE"
+
+[[dependencies.trail_rework]]
+modId="create_flight_control"
+type="optional"
+versionRange="[0.1.0,)"
+ordering="NONE"

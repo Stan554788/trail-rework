@@ -1,0 +1,21 @@
+{
+    "required":  true,
+    "minVersion":  "0.8",
+    "package":  "com.trailrework.mixin",
+    "compatibilityLevel":  "JAVA_21",
+    "client":  [
+                   "LevelRendererParticleMixin",
+                   "ParticleEngineMixin",
+                   "ExplosionMixin",
+                   "VirtualRocketParticlesMixin",
+                   "VirtualRocketVisualsMixin",
+                   "SonicAerodynamicTrailMixin",
+                   "SonicCloudParticleBlockMixin",
+                   "SonicBoomCloudPayloadMixin",
+                   "TaovRocketTrailMixin",
+                   "AeroCreatorScreenMixin"
+               ],
+    "injectors":  {
+                      "defaultRequire":  1
+                  }
+}

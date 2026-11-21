@@ -1,0 +1,609 @@
+package com.trailrework;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import java.util.Locale;
+
+/** One tunable trail look. */
+public final class TrailSettings {
+   /** How the visible trail is bounded. */
+   public enum Extent {
+      /** Fades out after {@code lifetimeTicks} regardless of speed. */
+      TIME,
+      /** Always spans {@code maxLength} blocks of travelled path. */
+      LENGTH
+   }
+
+   /**
+    * What the width / density gradient is a function of.
+    *
+    * <p>{@link #TIME} is the original behaviour: {@code t = age / lifetime}, so a sample gets thicker as it
+    * ages. {@link #LENGTH} drives it from the travelled distance behind the emitter instead, which is a
+    * stable quantity (it never resets, is never re-scaled and does not care about the frame clock).
+    */
+   public enum Gradient {
+      TIME,
+      LENGTH
+   }
+
+   public String name = "profile";
+   public Extent extent = Extent.TIME;
+   public Gradient gradient = Gradient.TIME;
+   /** Length in blocks (1 block = 1 格) at which a {@link Gradient#LENGTH} trail reaches full width / density. */
+   public double rampLength = 40.0;
+   /**
+    * Shape of the length ramp, applied to {@code u = distance / ramp_length} before width / density.
+    *
+    * <p>1.0 is linear. Above 1 the near field stays a thin faint thread for the first blocks and only the
+    * part that has fallen further behind grows thick, which is what makes a fresh trail look like it is
+    * pulled out thin and then thickens from the back instead of a fully formed cone popping up.
+    */
+   public double rampExponent = 1.0;
+   /** Extra width the tail gains while it dissolves, as a fraction of the full width (smoke spreading). */
+   public double dissolveSpread = 0.0;
+   /**
+    * Length in blocks over which a {@link Gradient#LENGTH} ribbon tapers to a point at the emitter.
+    *
+    * <p>0 keeps the blunt end. A positive value turns the start into a needle: the width goes to zero exactly
+    * at the generation point and grows smoothly back to the normal length gradient within this many blocks,
+    * so there is no step or seam between the tip and the 40 block gradient.
+    */
+   public double taperLength = 0.0;
+   /** Density kept at the very tip of a length graded ribbon, as a fraction of the maximum (0 = invisible tip). */
+   public double headAlphaFraction = 0.0;
+   /** Fraction of the life after which a length graded ribbon starts to dissolve (1 = never). */
+   public double lifeFadeStart = 0.75;
+   public double lifetimeTicks = 100.0;
+   public double maxLength = 80.0;
+   public double fadeInTicks = 3.0;
+   /** The newest part of the ribbon is pulled in over this many ticks, so the tip melts into the emitter. */
+   public double neckTicks = 2.0;
+   /** "fade_out" (default), "fade_in" or "rise_fall" (faint -> dense -> quick tail fade). */
+   public String alphaCurve = "fade_out";
+   public double alphaMax = 205.0;
+   public double fadeExponent = 1.35;
+   public double widthStart = 0.11;
+   public double widthEnd = 1.26;
+   /** Optional multi stop gradient: {t, r, g, b} entries sorted by t. */
+   public java.util.List<double[]> colorStops = new java.util.ArrayList<>();
+   public int[] colorStart = {104, 104, 104};
+   public int[] colorEnd = {68, 68, 68};
+   public boolean secondaryRibbon = true;
+   public double secondaryAlpha = 0.28;
+   public double secondaryAlphaJitter = 0.08;
+   public double driftHorizontalMin = 0.0015;
+   public double driftHorizontalMax = 0.005;
+   public double driftVerticalMin = 0.004;
+   public double driftVerticalMax = 0.008;
+   public int maxSamples = 128;
+   /** Clumpy smoke stuck to the ribbon: average puffs per sample (0 = off). */
+   public double puffDensity = 0.0;
+   public double puffSizeMin = 0.5;
+   public double puffSizeMax = 1.8;
+   public double puffSpread = 0.6;
+   public double puffAlpha = 0.55;
+   /**
+    * Extra puff size by the end of the gradient, as a fraction of the puff size band.
+    *
+    * <p>0 keeps every puff inside {@code puff_size_min .. puff_size_max} (what a flare wants). A positive
+    * value multiplies a puff's size by {@code 1 + puff_size_growth * t}, so the smoke right behind the
+    * projectile stays compact while the older part of the plume opens up into clouds.
+    */
+   public double puffSizeGrowth = 0.0;
+   /** Same idea for {@link #puffSpread}: how far puffs scatter off the ribbon line, opened up with age. */
+   public double puffSpreadGrowth = 0.0;
+   /**
+    * Extra lateral scatter as a fraction of the ribbon's own half width.
+    *
+    * <p>A narrow ribbon (1 block) is filled by a handful of puff blocks, but a missile plume nine blocks
+    * across swallows them completely: every puff ends up inside the band and the clumps are invisible. This
+    * spreads the puffs across the ribbon instead of along its centre line, so 1.0 means "as wide as the
+    * ribbon". 0 keeps the old absolute behaviour, which is what the flare wants.
+    */
+   public double puffWidthFraction = 0.0;
+   /** Extra puff size as a fraction of the ribbon's half width (0 = only {@code puff_size_*}). */
+   public double puffSizeFraction = 0.0;
+   /**
+    * Grow a puff with distance so a far plume still reads as smoke.
+    *
+    * <p>A three block puff is sub pixel beyond a few hundred blocks: the ribbon is still there (it is nine
+    * blocks wide) but the smoke disappears, which is exactly what "no smoke at beyond visual range" looked
+    * like. The factor is {@code 1 + (distance - puff_distance_min) * scale}, capped by
+    * {@link #puffDistanceScaleMax}, so near smoke is untouched and far smoke keeps a usable screen size.
+    */
+   public double puffDistanceScale = 0.0;
+   public double puffDistanceScaleMax = 6.0;
+   /** Distance in blocks beyond which {@link #puffDistanceScale} starts to apply. */
+   public double puffDistanceMin = 80.0;
+   /**
+    * Optional packed 0xRRGGBB tint for the puffs, -1 = use the ribbon colour.
+    *
+    * <p>White puffs on a white ribbon are invisible: they blend into the band and the plume reads as one
+    * smooth sheet. A slightly darker tone makes each blob show as volume without looking like dirt.
+    */
+   public int puffColor = -1;
+
+   /**
+    * Clamp the tail density so it can only fade, never brighten (see TrailRenderer.enforceMonotoneFade).
+    *
+    * <p>Opt in per profile: the missile plume needs it, while the aerodynamic and flare ribbons are tuned
+    * around their own curves and must not be altered by it.
+    */
+   public boolean monotoneFade = false;
+   /**
+    * Optional second ribbon drawn from the same samples, with its own settings.
+    *
+    * <p>One emitter, two layers: the smoke plume (this profile) plus a thin, crisp, unbroken core line
+    * inside it. Null = single layer. The nested block is parsed with the same reader, so it accepts
+    * every key a normal profile does (width, alpha, gradient, lifetime, ...).
+    */
+   private TrailSettings core;
+
+   /** The nested core ribbon, or null when this profile draws one layer only. */
+   public TrailSettings core() {
+      return this.core;
+   }
+   public double renderDistance = 768.0;
+   /** Emit nothing slower than this (blocks per tick). 0 = always emit. */
+   public double minSpeed = 0.0;
+   /** Fill the gap between two samples with extra points this far apart (blocks). 0 = off. */
+   public double interpolationStep = 0.0;
+   /** Re-split every segment into pieces this long so quads are uniform (0 = off). */
+   public double resampleStep = 0.6;
+   public int interpolationMax = 6;
+
+   public static TrailSettings defaults(String name) {
+      TrailSettings settings = new TrailSettings();
+      settings.name = name;
+      return settings;
+   }
+
+   public TrailSettings copy() {
+      TrailSettings other = new TrailSettings();
+      other.name = this.name;
+      other.extent = this.extent;
+      other.lifetimeTicks = this.lifetimeTicks;
+      other.maxLength = this.maxLength;
+      other.fadeInTicks = this.fadeInTicks;
+      other.gradient = this.gradient;
+      other.rampLength = this.rampLength;
+      other.rampExponent = this.rampExponent;
+      other.dissolveSpread = this.dissolveSpread;
+      other.taperLength = this.taperLength;
+      other.headAlphaFraction = this.headAlphaFraction;
+      other.lifeFadeStart = this.lifeFadeStart;
+      other.neckTicks = this.neckTicks;
+      other.alphaCurve = this.alphaCurve;
+      other.alphaMax = this.alphaMax;
+      other.fadeExponent = this.fadeExponent;
+      other.widthStart = this.widthStart;
+      other.widthEnd = this.widthEnd;
+      other.colorStops = new java.util.ArrayList<>(this.colorStops);
+      other.colorStart = this.colorStart.clone();
+      other.colorEnd = this.colorEnd.clone();
+      other.secondaryRibbon = this.secondaryRibbon;
+      other.puffDensity = this.puffDensity;
+      other.puffSizeMin = this.puffSizeMin;
+      other.puffSizeMax = this.puffSizeMax;
+      other.puffSpread = this.puffSpread;
+      other.puffAlpha = this.puffAlpha;
+      other.puffSizeGrowth = this.puffSizeGrowth;
+      other.puffSpreadGrowth = this.puffSpreadGrowth;
+      other.puffWidthFraction = this.puffWidthFraction;
+      other.puffSizeFraction = this.puffSizeFraction;
+      other.puffDistanceScale = this.puffDistanceScale;
+      other.puffDistanceScaleMax = this.puffDistanceScaleMax;
+      other.puffDistanceMin = this.puffDistanceMin;
+      other.puffColor = this.puffColor;
+      other.core = this.core == null ? null : this.core.copy();
+      other.monotoneFade = this.monotoneFade;
+      other.secondaryAlpha = this.secondaryAlpha;
+      other.secondaryAlphaJitter = this.secondaryAlphaJitter;
+      other.driftHorizontalMin = this.driftHorizontalMin;
+      other.driftHorizontalMax = this.driftHorizontalMax;
+      other.driftVerticalMin = this.driftVerticalMin;
+      other.driftVerticalMax = this.driftVerticalMax;
+      other.maxSamples = this.maxSamples;
+      other.renderDistance = this.renderDistance;
+      other.minSpeed = this.minSpeed;
+      other.interpolationStep = this.interpolationStep;
+      other.resampleStep = this.resampleStep;
+      other.interpolationMax = this.interpolationMax;
+      return other;
+   }
+
+   public void read(JsonObject json) {
+      String mode = json.has("extent_mode") ? json.get("extent_mode").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+      if (mode.equals("length")) {
+         this.extent = Extent.LENGTH;
+      } else if (mode.equals("time")) {
+         this.extent = Extent.TIME;
+      }
+
+      String gradientMode = json.has("gradient_mode") ? json.get("gradient_mode").getAsString().trim().toLowerCase(Locale.ROOT) : "";
+      if (gradientMode.equals("length")) {
+         this.gradient = Gradient.LENGTH;
+      } else if (gradientMode.equals("time")) {
+         this.gradient = Gradient.TIME;
+      }
+
+      this.rampLength = Math.max(0.5, readDouble(json, "ramp_length", this.rampLength));
+      this.rampExponent = clamp(readDouble(json, "ramp_exponent", this.rampExponent), 0.1, 6.0);
+      this.dissolveSpread = Math.max(0.0, readDouble(json, "dissolve_spread", this.dissolveSpread));
+      this.taperLength = Math.max(0.0, readDouble(json, "taper_length", this.taperLength));
+      this.headAlphaFraction = clamp(readDouble(json, "head_alpha_fraction", this.headAlphaFraction), 0.0, 1.0);
+      this.lifeFadeStart = clamp(readDouble(json, "life_fade_start", this.lifeFadeStart), 0.0, 1.0);
+      this.lifetimeTicks = Math.max(1.0, readDouble(json, "lifetime_ticks", this.lifetimeTicks));
+      this.maxLength = Math.max(1.0, readDouble(json, "max_length", this.maxLength));
+      this.fadeInTicks = Math.max(0.0, readDouble(json, "fade_in_ticks", this.fadeInTicks));
+      this.neckTicks = Math.max(0.0, readDouble(json, "neck_ticks", this.neckTicks));
+      if (json.has("alpha_curve")) {
+         this.alphaCurve = json.get("alpha_curve").getAsString();
+      }
+      this.alphaMax = clamp(readDouble(json, "alpha_max", this.alphaMax), 0.0, 255.0);
+      this.fadeExponent = Math.max(0.05, readDouble(json, "fade_exponent", this.fadeExponent));
+      this.widthStart = Math.max(0.0, readDouble(json, "width_start", this.widthStart));
+      this.widthEnd = Math.max(0.0, readDouble(json, "width_end", this.widthEnd));
+      this.colorStops = readStops(json, "color_stops", this.colorStops);
+      this.colorStart = readColor(json, "color_start_rgb", this.colorStart);
+      this.colorEnd = readColor(json, "color_end_rgb", this.colorEnd);
+      this.secondaryRibbon = readBoolean(json, "secondary_ribbon", this.secondaryRibbon);
+      this.secondaryAlpha = clamp(readDouble(json, "secondary_alpha", this.secondaryAlpha), 0.0, 1.0);
+      this.secondaryAlphaJitter = clamp(readDouble(json, "secondary_alpha_jitter", this.secondaryAlphaJitter), 0.0, 1.0);
+      this.driftHorizontalMin = readDouble(json, "drift_horizontal_min", this.driftHorizontalMin);
+      this.driftHorizontalMax = readDouble(json, "drift_horizontal_max", this.driftHorizontalMax);
+      this.driftVerticalMin = readDouble(json, "drift_vertical_min", this.driftVerticalMin);
+      this.driftVerticalMax = readDouble(json, "drift_vertical_max", this.driftVerticalMax);
+      this.maxSamples = Math.max(2, (int)readDouble(json, "max_samples", (double)this.maxSamples));
+      this.puffDensity = Math.max(0.0, readDouble(json, "puff_density", this.puffDensity));
+      this.puffSizeMin = Math.max(0.02, readDouble(json, "puff_size_min", this.puffSizeMin));
+      this.puffSizeMax = Math.max(this.puffSizeMin, readDouble(json, "puff_size_max", this.puffSizeMax));
+      this.puffSpread = Math.max(0.0, readDouble(json, "puff_spread", this.puffSpread));
+      this.puffAlpha = Math.max(0.0, readDouble(json, "puff_alpha", this.puffAlpha));
+      this.puffSizeGrowth = Math.max(0.0, readDouble(json, "puff_size_growth", this.puffSizeGrowth));
+      this.puffSpreadGrowth = Math.max(0.0, readDouble(json, "puff_spread_growth", this.puffSpreadGrowth));
+      if (json.has("core") && json.get("core").isJsonObject()) {
+         TrailSettings nested = defaults(this.name + "_core");
+         nested.read(json.getAsJsonObject("core"));
+         this.core = nested;
+      }
+      this.monotoneFade = readBoolean(json, "monotone_fade", this.monotoneFade);
+      this.puffWidthFraction = Math.max(0.0, readDouble(json, "puff_width_fraction", this.puffWidthFraction));
+      this.puffSizeFraction = Math.max(0.0, readDouble(json, "puff_size_fraction", this.puffSizeFraction));
+      this.puffDistanceScale = Math.max(0.0, readDouble(json, "puff_distance_scale", this.puffDistanceScale));
+      this.puffDistanceScaleMax = Math.max(1.0, readDouble(json, "puff_distance_scale_max", this.puffDistanceScaleMax));
+      this.puffDistanceMin = Math.max(0.0, readDouble(json, "puff_distance_min", this.puffDistanceMin));
+      if (json.has("puff_color_rgb")) {
+         JsonArray rgb = json.getAsJsonArray("puff_color_rgb");
+         if (rgb != null && rgb.size() >= 3) {
+            this.puffColor = (rgb.get(0).getAsInt() & 0xFF) << 16 | (rgb.get(1).getAsInt() & 0xFF) << 8 | (rgb.get(2).getAsInt() & 0xFF);
+         }
+      }
+      this.renderDistance = Math.max(16.0, readDouble(json, "render_distance", this.renderDistance));
+      this.minSpeed = Math.max(0.0, readDouble(json, "min_speed", this.minSpeed));
+      this.interpolationStep = Math.max(0.0, readDouble(json, "interpolation_step", this.interpolationStep));
+      this.resampleStep = Math.max(0.0, readDouble(json, "resample_step", this.resampleStep));
+      this.interpolationMax = Math.max(0, Math.min(32, (int)readDouble(json, "interpolation_max", (double)this.interpolationMax)));
+   }
+
+   public JsonObject toJson() {
+      JsonObject json = new JsonObject();
+      json.addProperty("extent_mode", this.extent == Extent.LENGTH ? "length" : "time");
+      json.addProperty("gradient_mode", this.gradient == Gradient.LENGTH ? "length" : "time");
+      json.addProperty("ramp_length", this.rampLength);
+      json.addProperty("ramp_exponent", this.rampExponent);
+      json.addProperty("dissolve_spread", this.dissolveSpread);
+      json.addProperty("taper_length", this.taperLength);
+      json.addProperty("head_alpha_fraction", this.headAlphaFraction);
+      json.addProperty("life_fade_start", this.lifeFadeStart);
+      json.addProperty("lifetime_ticks", this.lifetimeTicks);
+      json.addProperty("max_length", this.maxLength);
+      json.addProperty("fade_in_ticks", this.fadeInTicks);
+      json.addProperty("neck_ticks", this.neckTicks);
+      json.addProperty("alpha_curve", this.alphaCurve);
+      json.addProperty("alpha_max", this.alphaMax);
+      json.addProperty("fade_exponent", this.fadeExponent);
+      json.addProperty("width_start", this.widthStart);
+      json.addProperty("width_end", this.widthEnd);
+      if (!this.colorStops.isEmpty()) {
+         JsonArray stops = new JsonArray();
+         for (double[] stop : this.colorStops) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("at", stop[0]);
+            entry.add("rgb", colorArray(new int[]{(int)stop[1], (int)stop[2], (int)stop[3]}));
+            stops.add(entry);
+         }
+         json.add("color_stops", stops);
+      }
+      json.add("color_start_rgb", colorArray(this.colorStart));
+      json.add("color_end_rgb", colorArray(this.colorEnd));
+      json.addProperty("secondary_ribbon", this.secondaryRibbon);
+      json.addProperty("secondary_alpha", this.secondaryAlpha);
+      json.addProperty("secondary_alpha_jitter", this.secondaryAlphaJitter);
+      json.addProperty("drift_horizontal_min", this.driftHorizontalMin);
+      json.addProperty("drift_horizontal_max", this.driftHorizontalMax);
+      json.addProperty("drift_vertical_min", this.driftVerticalMin);
+      json.addProperty("drift_vertical_max", this.driftVerticalMax);
+      json.addProperty("max_samples", this.maxSamples);
+      json.addProperty("render_distance", this.renderDistance);
+      json.addProperty("min_speed", this.minSpeed);
+      json.addProperty("interpolation_step", this.interpolationStep);
+      json.addProperty("resample_step", this.resampleStep);
+      json.addProperty("interpolation_max", this.interpolationMax);
+      json.addProperty("puff_density", this.puffDensity);
+      json.addProperty("puff_size_min", this.puffSizeMin);
+      json.addProperty("puff_size_max", this.puffSizeMax);
+      json.addProperty("puff_size_growth", this.puffSizeGrowth);
+      json.addProperty("puff_spread", this.puffSpread);
+      json.addProperty("puff_spread_growth", this.puffSpreadGrowth);
+      json.addProperty("monotone_fade", this.monotoneFade);
+      json.addProperty("puff_alpha", this.puffAlpha);
+      if (this.core != null) {
+         json.add("core", this.core.toJson());
+      }
+      json.addProperty("puff_width_fraction", this.puffWidthFraction);
+      json.addProperty("puff_size_fraction", this.puffSizeFraction);
+      json.addProperty("puff_distance_scale", this.puffDistanceScale);
+      json.addProperty("puff_distance_scale_max", this.puffDistanceScaleMax);
+      json.addProperty("puff_distance_min", this.puffDistanceMin);
+      if (this.puffColor >= 0) {
+         json.add("puff_color_rgb", colorArray(new int[]{(this.puffColor >> 16) & 0xFF, (this.puffColor >> 8) & 0xFF, this.puffColor & 0xFF}));
+      }
+      return json;
+   }
+
+   public double width(double t) {
+      double clamped = clamp(t, 0.0, 1.0);
+      return this.widthStart + clamped * (this.widthEnd - this.widthStart);
+   }
+
+   /**
+    * Growth of a whole trail: 0 when the emitter just started, 1 after {@code fade_in_ticks}.
+    *
+    * <p>Applied to the ribbon width as well as to its alpha, so a trail eases in from a thin light line
+    * to its full thickness and density instead of appearing fully formed the instant the gate opens.
+    * The ramp is driven by the trail's age, never by the age of a single sample: a per sample ramp would
+    * leave the newest metre of the ribbon invisible and read as a gap behind the emitter.
+    */
+   public double appear(double trailAge) {
+      if (this.fadeInTicks <= 0.0) {
+         return 1.0;
+      }
+
+      return smoothstep(0.0, 1.0, clamp(Math.max(0.0, trailAge) / this.fadeInTicks, 0.0, 1.0));
+   }
+
+   /** 0 at the very tip, 1 once a sample is {@code neck_ticks} old: the thin neck at the emitter. */
+   public double neck(double sampleAge) {
+      if (this.neckTicks <= 0.0) {
+         // disabled: a length graded ribbon is already thinnest at the tip, and this factor is driven by a
+         // sample's age, which is exactly the kind of input that must not touch the look any more
+         return 1.0;
+      }
+
+      return smoothstep(0.0, 1.0, clamp(Math.max(0.0, sampleAge) / this.neckTicks, 0.0, 1.0));
+   }
+
+   /**
+    * Width multiplier that turns the emitter end of a ribbon into a point.
+    *
+    * @param behind distance behind the generation point, in blocks (1 block = 1 格)
+    */
+   public double taper(double behind) {
+      if (this.taperLength <= 0.0) {
+         return 1.0;
+      }
+
+      return smoothstep(0.0, this.taperLength, Math.max(0.0, behind));
+   }
+
+   /**
+    * Dissolve progress of a sample: 0 while it is still part of the solid ribbon, 1 at the very end of its
+    * life (where it has to be invisible already, so trimming it away is not a visible cut).
+    */
+   public double dissolve(double lifeFraction) {
+      if (this.lifeFadeStart >= 1.0) {
+         return 0.0;
+      }
+
+      return smoothstep(this.lifeFadeStart, 1.0, clamp(lifeFraction, 0.0, 1.0));
+   }
+
+   /**
+    * Density of an old sample: the smoke thins out as it dissolves.
+    *
+    * @param lifeFraction age / frozen lifetime, only used to dissolve the tail at the end of its life
+    */
+   public double lifeFade(double lifeFraction) {
+      return 1.0 - dissolve(lifeFraction);
+   }
+
+   /**
+    * Width multiplier of an old sample: while it dissolves the smoke also <em>spreads</em>.
+    *
+    * <p>Without this the ribbon kept its full width while its alpha went to zero, so the tail read as a
+    * uniformly thick line that is being deleted from the back instead of smoke fading away.
+    */
+   public double dissolveWiden(double lifeFraction) {
+      if (this.dissolveSpread <= 0.0) {
+         return 1.0;
+      }
+
+      // pow < 1 so the cloud starts billowing a touch before its density is gone
+      return 1.0 + this.dissolveSpread * Math.pow(dissolve(lifeFraction), 0.75);
+   }
+
+   public int alpha(double t, double age, double scale) {
+      double clamped = clamp(t, 0.0, 1.0);
+      double shape = this.shape(clamped);
+      if (this.gradient == Gradient.LENGTH) {
+         // never fully transparent at the tip, otherwise the ribbon appears to start a few blocks behind
+         // the generator even though it is drawn right up to it
+         shape = this.headAlphaFraction + (1.0 - this.headAlphaFraction) * shape;
+      }
+
+      double value = this.alphaMax * shape * scale;
+      return (int)Math.round(clamp(value, 0.0, 255.0));
+   }
+
+   private double shape(double t) {
+      switch (this.alphaCurve) {
+         case "fade_in" -> {
+            return Math.pow(t, this.fadeExponent);
+         }
+         case "rise_fall" -> {
+            // faint right after ejection, densest while it falls, then a quick dissolve
+            double rise = Math.pow(t, this.fadeExponent);
+            double tail = 1.0 - smoothstep(0.82, 1.0, t);
+            return rise * tail;
+         }
+         default -> {
+            return Math.pow(1.0 - t, this.fadeExponent);
+         }
+      }
+   }
+
+   private static double smoothstep(double edge0, double edge1, double x) {
+      double t = clamp((x - edge0) / Math.max(1.0E-6, edge1 - edge0), 0.0, 1.0);
+      return t * t * (3.0 - 2.0 * t);
+   }
+
+   public int color(double t) {
+      double clamped = clamp(t, 0.0, 1.0);
+
+      if (!this.colorStops.isEmpty()) {
+         double[] previous = this.colorStops.get(0);
+         if (clamped <= previous[0]) {
+            return packColor(previous);
+         }
+
+         for (int index = 1; index < this.colorStops.size(); index++) {
+            double[] next = this.colorStops.get(index);
+            if (clamped <= next[0]) {
+               double span = Math.max(1.0E-6, next[0] - previous[0]);
+               double u = smoothstep(0.0, 1.0, (clamped - previous[0]) / span);
+               return packColor(previous, next, u);
+            }
+
+            previous = next;
+         }
+
+         return packColor(previous);
+      }
+
+      // two stop gradient, eased so the transition reads as a smooth ramp instead of a linear wipe
+      double eased = smoothstep(0.0, 1.0, clamped);
+      return lerp(this.colorStart[0], this.colorEnd[0], eased) << 16
+         | lerp(this.colorStart[1], this.colorEnd[1], eased) << 8
+         | lerp(this.colorStart[2], this.colorEnd[2], eased);
+   }
+
+   private static int packColor(double[] stop) {
+      return packColor(stop, stop, 1.0);
+   }
+
+   private static int packColor(double[] from, double[] to, double u) {
+      return lerp((int)from[1], (int)to[1], u) << 16 | lerp((int)from[2], (int)to[2], u) << 8 | lerp((int)from[3], (int)to[3], u);
+   }
+
+   static java.util.List<double[]> readStops(JsonObject json, String key, java.util.List<double[]> fallback) {
+      try {
+         JsonElement element = json.get(key);
+         if (element == null || !element.isJsonArray()) {
+            return fallback;
+         }
+
+         java.util.List<double[]> out = new java.util.ArrayList<>();
+         for (JsonElement item : element.getAsJsonArray()) {
+            if (!item.isJsonObject()) {
+               continue;
+            }
+
+            JsonObject stop = item.getAsJsonObject();
+            double at = clamp(readDouble(stop, "at", 0.0), 0.0, 1.0);
+            int[] rgb = readColor(stop, "rgb", new int[]{255, 255, 255});
+            out.add(new double[]{at, rgb[0], rgb[1], rgb[2]});
+         }
+
+         out.sort(java.util.Comparator.comparingDouble(entry -> entry[0]));
+         return out.isEmpty() ? fallback : out;
+      } catch (Throwable ignored) {
+         return fallback;
+      }
+   }
+
+   private static int lerp(int start, int end, double t) {
+      int value = (int)Math.round(start + (end - start) * t);
+      return Math.max(0, Math.min(255, value));
+   }
+
+   private static JsonArray colorArray(int[] color) {
+      JsonArray array = new JsonArray();
+      array.add(color[0]);
+      array.add(color[1]);
+      array.add(color[2]);
+      return array;
+   }
+
+   static double readDouble(JsonObject json, String key, double fallback) {
+      try {
+         JsonElement element = json.get(key);
+         return element == null || element.isJsonNull() ? fallback : element.getAsDouble();
+      } catch (Throwable ignored) {
+         return fallback;
+      }
+   }
+
+   static boolean readBoolean(JsonObject json, String key, boolean fallback) {
+      try {
+         JsonElement element = json.get(key);
+         return element == null || element.isJsonNull() ? fallback : element.getAsBoolean();
+      } catch (Throwable ignored) {
+         return fallback;
+      }
+   }
+
+   static int[] readColor(JsonObject json, String key, int[] fallback) {
+      try {
+         JsonElement element = json.get(key);
+         if (element == null || !element.isJsonArray()) {
+            return fallback;
+         }
+
+         JsonArray array = element.getAsJsonArray();
+         if (array.size() < 3) {
+            return fallback;
+         }
+
+         int[] out = new int[3];
+         for (int index = 0; index < 3; index++) {
+            out[index] = Math.max(0, Math.min(255, array.get(index).getAsInt()));
+         }
+
+         return out;
+      } catch (Throwable ignored) {
+         return fallback;
+      }
+   }
+
+   private static double clamp(double value, double min, double max) {
+      return Math.max(min, Math.min(max, value));
+   }
+
+   @Override
+   public String toString() {
+      return String.format(
+         Locale.ROOT,
+         "%s[%s life=%.0f width=%.2f->%.2f alpha=%.0f rgb=%s->%s]",
+         this.name,
+         this.extent,
+         this.lifetimeTicks,
+         this.widthStart,
+         this.widthEnd,
+         this.alphaMax,
+         java.util.Arrays.toString(this.colorStart),
+         java.util.Arrays.toString(this.colorEnd)
+      );
+   }
+}
