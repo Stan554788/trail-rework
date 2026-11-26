@@ -77,6 +77,9 @@ public final class EntityTrailDriver {
       ParticleTrailFeed.tick();
 
 
+      // 0.15.0：这一 tick 的尾迹由一个粒子在粒子通道里画（光影包才认得）
+      TrailRenderer.pumpBatchParticle();
+
       if (--debugCooldown <= 0) {
          debugCooldown = 20;
          TrailConfig.debugTick();

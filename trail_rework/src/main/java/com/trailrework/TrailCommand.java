@@ -266,6 +266,13 @@ public final class TrailCommand {
             + "t)"
       );
       say(source, "smoke type: " + SmokeRenderType.status());
+      say(
+         source,
+         "channel: stage=after_level modelview="
+            + (TrailConfig.flattenModelView() ? "flattened" : "kept")
+            + " vertex=position_tex_color particle_fallback="
+            + TrailConfig.renderViaParticles()
+      );
       say(source, SonicBoom.status());
       say(source, SonicCone.describe());
       say(source, SonicProfiles.status());

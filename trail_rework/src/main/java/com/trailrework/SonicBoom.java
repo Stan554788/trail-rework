@@ -722,12 +722,9 @@ final class SonicBoom {
       return hasBiggerCompanion(child, childTrack, BODIES, TRACKS);
    }
 
-   /** 两个盒子表面之间的距离（重叠就是 0）。 */
+   /** 两个盒子表面之间的距离（重叠就是 0）。实现搬到了 {@link SonicCluster#separation}，双端共用一份。 */
    static double boxSeparation(SableSubLevels.Body first, SableSubLevels.Body second) {
-      double dx = Math.max(0.0, Math.abs(first.cx() - second.cx()) - (first.sx() + second.sx()) * 0.5);
-      double dy = Math.max(0.0, Math.abs(first.cy() - second.cy()) - (first.sy() + second.sy()) * 0.5);
-      double dz = Math.max(0.0, Math.abs(first.cz() - second.cz()) - (first.sz() + second.sz()) * 0.5);
-      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+      return SonicCluster.separation(first, second);
    }
 
    /**

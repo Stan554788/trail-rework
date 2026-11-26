@@ -86,13 +86,28 @@ public final class TrailConfig {
    private static boolean debug;
    private static boolean debugDemo;
    /**
-    * 尾迹用自己的 core shader 画（{@link TrailShaders}），而不是 vanilla 的 {@code position_color}。
+    * 灏捐抗鐢ㄨ嚜宸辩殑 core shader 鐢伙紙{@link TrailShaders}锛夛紝鑰屼笉鏄?vanilla 鐨?{@code position_color}銆?
     *
-    * <p>这是光影兼容的关键开关：用 {@code position_color} 时 Iris 会把尾迹塞进光影包的
-    * {@code gbuffers_basic}（不透明通道），透明度和烟雾感会被那个通道吃掉。改成自己的 shader 就不会被替换。
-    * 只在 {@code SmokeRenderType} 第一次构造时读一次，所以改这个键要**重启游戏**（不像其它键存盘即生效）。
+    * <p>杩欐槸鍏夊奖鍏煎鐨勫叧閿紑鍏筹細鐢?{@code position_color} 鏃?Iris 浼氭妸灏捐抗濉炶繘鍏夊奖鍖呯殑
+    * {@code gbuffers_basic}锛堜笉閫忔槑閫氶亾锛夛紝閫忔槑搴﹀拰鐑熼浘鎰熶細琚偅涓€氶亾鍚冩帀銆傛敼鎴愯嚜宸辩殑 shader 灏变笉浼氳鏇挎崲銆?
+    * 鍙湪 {@code SmokeRenderType} 绗竴娆℃瀯閫犳椂璇讳竴娆★紝鎵€浠ユ敼杩欎釜閿**閲嶅惎娓告垙**锛堜笉鍍忓叾瀹冮敭瀛樼洏鍗崇敓鏁堬級銆?
     */
    private static boolean ownSmokeShader = true;
+   /**
+    * 0.15.0：整层尾迹改由一个 {@code PARTICLE_SHEET_TRANSLUCENT} 粒子来画（见 TrailParticles）。
+    *
+    * <p>开光影时这是「和场景融合」的唯一办法：粒子通道会被光影包接管，吃到 lightmap / 雾 / 曝光；
+    * 我们自己的 core shader 虽然不会被改名，但也吃不到任何后处理，看着发亮。关掉它退回 0.14.0 的自绘路径。
+    */
+   private static boolean renderViaParticles = false;
+   /**
+    * 0.16.0: flatten the modelview stack while the trail is drawn (same as the fire control / Mianbao channel).
+    *
+    * <p>The camera transform moves from the GPU modelview to the CPU side ({@code event.getModelViewMatrix()}),
+    * so whatever matrix the level pass left behind can no longer push the trail off screen. Turn this off to
+    * get exactly the 0.15.x behaviour back (GPU modelview untouched).
+    */
+   private static boolean flattenModelView = true;
    private static Path path;
    private static long stamp = Long.MIN_VALUE;
    private static int cooldown;
@@ -156,6 +171,16 @@ public final class TrailConfig {
    /** See {@link #ownSmokeShader}: draw the trail with our own core shader so shaderpacks cannot reroute it. */
    public static boolean ownSmokeShader() {
       return ownSmokeShader;
+   }
+
+   /** See {@link #renderViaParticles}: draw the trail layer through the vanilla particle pipeline (0.15.0). */
+   public static boolean renderViaParticles() {
+      return renderViaParticles;
+   }
+
+   /** See {@link #flattenModelView}: draw with an identity modelview (0.16.0, the reference channel). */
+   public static boolean flattenModelView() {
+      return flattenModelView;
    }
 
    static Set<String> cleanupProfiles() {
@@ -255,7 +280,7 @@ public final class TrailConfig {
     * Direction the emitter is travelling in (unit vector, world units = blocks), or null until it moved.
     *
     * <p>Used to shift the generated ribbon backwards along its own direction, in blocks: 1 block is exactly
-    * 1 world unit in this code base, so a "4 格" offset is {@code 4.0} in these units.
+    * 1 world unit in this code base, so a "4 鏍? offset is {@code 4.0} in these units.
     */
    public static net.minecraft.world.phys.Vec3 aeroTravelDirection(long key) {
       return AERO_DIRECTION.get(key);
@@ -478,14 +503,14 @@ public final class TrailConfig {
          ? position.subtract(velocity.scale(0.25))
          : position;
 
-      // 一级 ID（弹体级）：proxy 实体 id（火控虚拟弹的真身份）→ 弹体实体（紧匹配）→ 铸造
+      // 涓€绾?ID锛堝脊浣撶骇锛夛細proxy 瀹炰綋 id锛堢伀鎺ц櫄鎷熷脊鐨勭湡韬唤锛夆啋 寮逛綋瀹炰綋锛堢揣鍖归厤锛夆啋 閾搁€?
       long level1 = MissileTrailLink.identifyVirtual(level, position, velocity);
       if (level1 == 0L) {
          return;
       }
 
-      // 这一发弹从这一刻起由火控的虚拟排气画：它自己的尾迹粒子在接下来几 tick 内保持沉默
-      // （见 virtual_trail.block_particles），一个喷口只有一个生产者
+      // 杩欎竴鍙戝脊浠庤繖涓€鍒昏捣鐢辩伀鎺х殑铏氭嫙鎺掓皵鐢伙細瀹冭嚜宸辩殑灏捐抗绮掑瓙鍦ㄦ帴涓嬫潵鍑?tick 鍐呬繚鎸佹矇榛?
+      // 锛堣 virtual_trail.block_particles锛夛紝涓€涓柗鍙ｅ彧鏈変竴涓敓浜ц€?
       MissileTrailLink.markVirtual(position, velocity, level.getGameTime(), level1);
       MissileTrailLink.sampleVirtual(level, virtualTrail.profile, exhaust, level1);
    }
@@ -638,8 +663,8 @@ public final class TrailConfig {
 
       String sourceProfile = sourceFor(type);
       if (sourceProfile != null) {
-         // 弹体自己已经在画这条尾迹（实体驱动 / 火控虚拟排气）→ 粒子只吞掉，不再喂一条新的带子。
-         // “附近有没有别的带子”这种就近判定（旧 identityCovers）已经删掉：它会把邻弹的粒子一起吞掉。
+         // 寮逛綋鑷繁宸茬粡鍦ㄧ敾杩欐潯灏捐抗锛堝疄浣撻┍鍔?/ 鐏帶铏氭嫙鎺掓皵锛夆啋 绮掑瓙鍙悶鎺夛紝涓嶅啀鍠備竴鏉℃柊鐨勫甫瀛愩€?
+         // 鈥滈檮杩戞湁娌℃湁鍒殑甯﹀瓙鈥濊繖绉嶅氨杩戝垽瀹氾紙鏃?identityCovers锛夊凡缁忓垹鎺夛細瀹冧細鎶婇偦寮圭殑绮掑瓙涓€璧峰悶鎺夈€?
          String owner = EmitterIndex.ownerAt(x, y, z);
          boolean owned = owner != null || EmitterIndex.ownerKeyBehind(x, y, z) != 0L;
          if (!owned) {
@@ -894,6 +919,12 @@ public final class TrailConfig {
       debug = TrailSettings.readBoolean(json, "debug", false);
       debugDemo = TrailSettings.readBoolean(json, "debug_demo", false);
       ownSmokeShader = TrailSettings.readBoolean(json, "own_smoke_shader", true);
+      // 0.16.0 migration: a config file written before 0.16.0 has no "flatten_modelview" key, and its
+      // "render_via_particles: true" was the 0.15.0 default - it must not keep the old particle channel
+      // selected, or upgrading would silently change nothing. 0.16.0 draws through the RenderType channel.
+      boolean pre016 = !json.has("flatten_modelview");
+      renderViaParticles = !pre016 && TrailSettings.readBoolean(json, "render_via_particles", false);
+      flattenModelView = TrailSettings.readBoolean(json, "flatten_modelview", true);
       suppressionRadius = TrailSettings.readDouble(json, "suppression_radius", suppressionRadius);
       cleanupRadius = Math.max(0.0, TrailSettings.readDouble(json, "cleanup_radius", cleanupRadius));
       suppressAlways = TrailSettings.readBoolean(json, "suppress_always", suppressAlways);
@@ -944,15 +975,15 @@ public final class TrailConfig {
          sonicBoom.cooldownTicks = Math.max(0, Math.min(12000, (int)TrailSettings.readDouble(boomJson, "cooldown_ticks", (double)sonicBoom.cooldownTicks)));
          sonicBoom.suppressChildBodies = TrailSettings.readBoolean(boomJson, "suppress_child_bodies", sonicBoom.suppressChildBodies);
          sonicBoom.maxDistance = Math.max(16.0, TrailSettings.readDouble(boomJson, "max_distance", sonicBoom.maxDistance));
-         // 0.9.3：视觉 768 格、音效 256 格分开；远距离放大（和气动尾迹的 puff_distance_scale 同思路）
+         // 0.9.3锛氳瑙?768 鏍笺€侀煶鏁?256 鏍煎垎寮€锛涜繙璺濈鏀惧ぇ锛堝拰姘斿姩灏捐抗鐨?puff_distance_scale 鍚屾€濊矾锛?
          sonicBoom.soundDistance = Math.max(0.0, TrailSettings.readDouble(boomJson, "sound_distance", sonicBoom.soundDistance));
          sonicBoom.distanceScale = Math.max(0.0, Math.min(0.1, TrailSettings.readDouble(boomJson, "distance_scale", sonicBoom.distanceScale)));
          sonicBoom.distanceScaleMax = Math.max(1.0, Math.min(16.0, TrailSettings.readDouble(boomJson, "distance_scale_max", sonicBoom.distanceScaleMax)));
          sonicBoom.distanceMin = Math.max(0.0, Math.min(4096.0, TrailSettings.readDouble(boomJson, "distance_min", sonicBoom.distanceMin)));
          sonicBoom.maxPerTick = Math.max(1, Math.min(32, (int)TrailSettings.readDouble(boomJson, "max_per_tick", (double)sonicBoom.maxPerTick)));
-         // 0.11.1：服务端权威时客户端补云的等待 tick（0 = 立刻自己补，效果≈0.10.0 的纯客户端判定）
+         // 0.11.1锛氭湇鍔＄鏉冨▉鏃跺鎴风琛ヤ簯鐨勭瓑寰?tick锛? = 绔嬪埢鑷繁琛ワ紝鏁堟灉鈮?.10.0 鐨勭函瀹㈡埛绔垽瀹氾級
          sonicBoom.fallbackTicks = Math.max(0, Math.min(200, (int)TrailSettings.readDouble(boomJson, "fallback_ticks", (double)sonicBoom.fallbackTicks)));
-         // 0.8.4：物理体簇 = 外接盒间距 ≤ 这个值的连通分量；调整器放在哪个创造栏
+         // 0.8.4锛氱墿鐞嗕綋绨?= 澶栨帴鐩掗棿璺?鈮?杩欎釜鍊肩殑杩為€氬垎閲忥紱璋冩暣鍣ㄦ斁鍦ㄥ摢涓垱閫犳爮
          sonicBoom.clusterLinkDistance = Math.max(0.0, Math.min(16.0, TrailSettings.readDouble(boomJson, "cluster_link_distance", sonicBoom.clusterLinkDistance)));
          if (boomJson.has("adjuster_tab")) {
             try {
@@ -966,55 +997,55 @@ public final class TrailConfig {
          sonicBoom.sizeMultiplier = Math.max(0.1, Math.min(20.0, TrailSettings.readDouble(boomJson, "size_multiplier", sonicBoom.sizeMultiplier)));
          sonicBoom.minRadius = Math.max(0.25, Math.min(256.0, TrailSettings.readDouble(boomJson, "min_radius", sonicBoom.minRadius)));
          sonicBoom.maxRadius = Math.max(1.0, Math.min(512.0, TrailSettings.readDouble(boomJson, "max_radius", sonicBoom.maxRadius)));
-         // 0.9.0：寿命改成 10~15 秒随机，另外多了「长出 / 散掉」两段时间（lifetime_ticks / fade_start 已废弃）
+         // 0.9.0锛氬鍛芥敼鎴?10~15 绉掗殢鏈猴紝鍙﹀澶氫簡銆岄暱鍑?/ 鏁ｆ帀銆嶄袱娈垫椂闂达紙lifetime_ticks / fade_start 宸插簾寮冿級
          sonicBoom.lifetimeMinTicks = Math.max(1, Math.min(2400, (int)TrailSettings.readDouble(boomJson, "lifetime_min_ticks", (double)sonicBoom.lifetimeMinTicks)));
          sonicBoom.lifetimeMaxTicks = Math.max(sonicBoom.lifetimeMinTicks, Math.min(2400, (int)TrailSettings.readDouble(boomJson, "lifetime_max_ticks", (double)sonicBoom.lifetimeMaxTicks)));
          sonicBoom.growTicks = Math.max(1, Math.min(400, (int)TrailSettings.readDouble(boomJson, "grow_ticks", (double)sonicBoom.growTicks)));
          sonicBoom.shrinkTicks = Math.max(1, Math.min(400, (int)TrailSettings.readDouble(boomJson, "shrink_ticks", (double)sonicBoom.shrinkTicks)));
          sonicBoom.dismissTicks = Math.max(0, Math.min(200, (int)TrailSettings.readDouble(boomJson, "dismiss_ticks", (double)sonicBoom.dismissTicks)));
          sonicBoom.revealBand = Math.max(0.02, Math.min(0.45, TrailSettings.readDouble(boomJson, "reveal_band", sonicBoom.revealBand)));
-         // 0.13.0：出现/消失的形状每次不同 + 开局多块残缺残块闪一下再合成整团
+         // 0.13.0锛氬嚭鐜?娑堝け鐨勫舰鐘舵瘡娆′笉鍚?+ 寮€灞€澶氬潡娈嬬己娈嬪潡闂竴涓嬪啀鍚堟垚鏁村洟
          sonicBoom.shapeVariety = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(boomJson, "shape_variety", sonicBoom.shapeVariety)));
          sonicBoom.flickerTicks = Math.max(0, Math.min(40, (int)TrailSettings.readDouble(boomJson, "flicker_ticks", (double)sonicBoom.flickerTicks)));
          sonicBoom.flickerFragments = Math.max(0, Math.min(12, (int)TrailSettings.readDouble(boomJson, "flicker_fragments", (double)sonicBoom.flickerFragments)));
          sonicBoom.flickerSpread = Math.max(0.0, Math.min(2.0, TrailSettings.readDouble(boomJson, "flicker_spread", sonicBoom.flickerSpread)));
          sonicBoom.flickerAlpha = Math.max(0.0, Math.min(2.0, TrailSettings.readDouble(boomJson, "flicker_alpha", sonicBoom.flickerAlpha)));
          sonicBoom.flickerSize = Math.max(0.1, Math.min(1.0, TrailSettings.readDouble(boomJson, "flicker_size", sonicBoom.flickerSize)));
-         // 0.14.0：每 pose_ticks 给客户端发一次云的世界位姿（远端没有物理体时靠它画）
+         // 0.14.0锛氭瘡 pose_ticks 缁欏鎴风鍙戜竴娆′簯鐨勪笘鐣屼綅濮匡紙杩滅娌℃湁鐗╃悊浣撴椂闈犲畠鐢伙級
          sonicBoom.poseTicks = Math.max(1, Math.min(20, (int)TrailSettings.readDouble(boomJson, "pose_ticks", (double)sonicBoom.poseTicks)));
          sonicBoom.segments = Math.max(8, Math.min(64, (int)TrailSettings.readDouble(boomJson, "segments", (double)sonicBoom.segments)));
          sonicBoom.baseVolume = Math.max(0.0, Math.min(64.0, TrailSettings.readDouble(boomJson, "base_volume", sonicBoom.baseVolume)));
          sonicBoom.volumePerBlock = Math.max(0.0, Math.min(4.0, TrailSettings.readDouble(boomJson, "volume_per_block", sonicBoom.volumePerBlock)));
          sonicBoom.maxVolume = Math.max(0.1, Math.min(64.0, TrailSettings.readDouble(boomJson, "max_volume", sonicBoom.maxVolume)));
-         // 0.8.0：锥形（SonicCone）的外观
+         // 0.8.0锛氶敟褰紙SonicCone锛夌殑澶栬
          sonicBoom.sizeScale = Math.max(0.1, Math.min(10.0, TrailSettings.readDouble(boomJson, "size_scale", sonicBoom.sizeScale)));
          sonicBoom.apexOffset = Math.max(0.0, Math.min(4.0, TrailSettings.readDouble(boomJson, "apex_offset", sonicBoom.apexOffset)));
          sonicBoom.baseOffset = Math.max(-4.0, Math.min(0.0, TrailSettings.readDouble(boomJson, "base_offset", sonicBoom.baseOffset)));
          sonicBoom.forwardOffset = Math.max(-64.0, Math.min(64.0, TrailSettings.readDouble(boomJson, "forward_offset", sonicBoom.forwardOffset)));
          sonicBoom.axialSteps = Math.max(2, Math.min(32, (int)TrailSettings.readDouble(boomJson, "axial_steps", (double)sonicBoom.axialSteps)));
          sonicBoom.alpha = Math.max(0, Math.min(255, (int)TrailSettings.readDouble(boomJson, "alpha", (double)sonicBoom.alpha)));
-         // 0.8.6：浓度由锥尖到锥口变浅 + 外部羽化
+         // 0.8.6锛氭祿搴︾敱閿ュ皷鍒伴敟鍙ｅ彉娴?+ 澶栭儴缇藉寲
          sonicBoom.densityApex = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(boomJson, "density_apex", sonicBoom.densityApex)));
          sonicBoom.densityMouth = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(boomJson, "density_mouth", sonicBoom.densityMouth)));
          sonicBoom.featherLayers = Math.max(1, Math.min(12, (int)TrailSettings.readDouble(boomJson, "feather_layers", (double)sonicBoom.featherLayers)));
          sonicBoom.featherSpread = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(boomJson, "feather_spread", sonicBoom.featherSpread)));
          sonicBoom.featherFalloff = Math.max(0.0, Math.min(6.0, TrailSettings.readDouble(boomJson, "feather_falloff", sonicBoom.featherFalloff)));
-         // 0.9.2：锥口那条圆边的柔化带（不设就是旧观感）
+         // 0.9.2锛氶敟鍙ｉ偅鏉″渾杈圭殑鏌斿寲甯︼紙涓嶈灏辨槸鏃ц鎰燂級
          sonicBoom.rimFade = Math.max(0.0, Math.min(0.6, TrailSettings.readDouble(boomJson, "rim_fade", sonicBoom.rimFade)));
-         // 0.8.7：锥面流动（锥尖 → 圆口边缘）；0.8.9 起是噪声驱动，flow_waves 已废弃（留在旧配置里也无害）
+         // 0.8.7锛氶敟闈㈡祦鍔紙閿ュ皷 鈫?鍦嗗彛杈圭紭锛夛紱0.8.9 璧锋槸鍣０椹卞姩锛宖low_waves 宸插簾寮冿紙鐣欏湪鏃ч厤缃噷涔熸棤瀹筹級
          sonicBoom.flowEnabled = TrailSettings.readBoolean(boomJson, "flow_enabled", sonicBoom.flowEnabled);
          sonicBoom.flowSpeed = Math.max(0.0, Math.min(20.0, TrailSettings.readDouble(boomJson, "flow_speed", sonicBoom.flowSpeed)));
          sonicBoom.flowNoiseScale = Math.max(0.5, Math.min(12.0, TrailSettings.readDouble(boomJson, "flow_noise_scale", sonicBoom.flowNoiseScale)));
          sonicBoom.flowAmount = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(boomJson, "flow_amount", sonicBoom.flowAmount)));
          sonicBoom.flowWobble = Math.max(0.0, Math.min(0.5, TrailSettings.readDouble(boomJson, "flow_wobble", sonicBoom.flowWobble)));
-         // 0.8.9：把圆锥内部填满（体积层）
+         // 0.8.9锛氭妸鍦嗛敟鍐呴儴濉弧锛堜綋绉眰锛?
          sonicBoom.volumeShells = Math.max(1, Math.min(20, (int)TrailSettings.readDouble(boomJson, "volume_shells", (double)sonicBoom.volumeShells)));
          sonicBoom.volumeShare = Math.max(0.0, Math.min(0.95, TrailSettings.readDouble(boomJson, "volume_share", sonicBoom.volumeShare)));
          sonicBoom.volumeFalloff = Math.max(0.0, Math.min(6.0, TrailSettings.readDouble(boomJson, "volume_falloff", sonicBoom.volumeFalloff)));
          sonicBoom.volumeInner = Math.max(0.0, Math.min(0.95, TrailSettings.readDouble(boomJson, "volume_inner", sonicBoom.volumeInner)));
          sonicBoom.colorEdge = TrailSettings.readColor(boomJson, "color_edge", sonicBoom.colorEdge);
          sonicBoom.colorCenter = TrailSettings.readColor(boomJson, "color_center", sonicBoom.colorCenter);
-         // 0.9.0：fade_start 已废弃（整段淡出换成按区块散掉）
+         // 0.9.0锛歠ade_start 宸插簾寮冿紙鏁存娣″嚭鎹㈡垚鎸夊尯鍧楁暎鎺夛級
       }
 
       if (json.has("explosion") && json.get("explosion").isJsonObject()) {
@@ -1411,7 +1442,7 @@ public final class TrailConfig {
       public boolean useBlockColor = true;
       public double referenceThickness = 0.2;
       public double referenceAlpha = 118.0;
-      /** How far the generated ribbon is shifted behind the emitter, in blocks (1 block = 1 格 = 1 unit). */
+      /** How far the generated ribbon is shifted behind the emitter, in blocks (1 block = 1 鏍?= 1 unit). */
       public double trailOffset = 0.0;
       /** First order low pass factor of the measured emitter speed (0.02 .. 1, higher = snappier). */
       public double speedSmoothing = 0.45;
@@ -1427,285 +1458,285 @@ public final class TrailConfig {
    }
 
    /**
-    * 音爆（{@link SonicBoom}）的外观参数。
+    * 闊崇垎锛坽@link SonicBoom}锛夌殑澶栬鍙傛暟銆?
     *
-    * <p>默认值全部照抄 Create: Flight Control 的 {@code SonicBoomConfig}（那个 mod 的 {@code config/create_flight_control-common.toml}），
-    * 所以抄过来的效果第一眼就该和飞控计算机上勾了音爆的飞机一模一样；要改风格就改这里，不用碰那边的配置。
+    * <p>榛樿鍊煎叏閮ㄧ収鎶?Create: Flight Control 鐨?{@code SonicBoomConfig}锛堥偅涓?mod 鐨?{@code config/create_flight_control-common.toml}锛夛紝
+    * 鎵€浠ユ妱杩囨潵鐨勬晥鏋滅涓€鐪煎氨璇ュ拰椋炴帶璁＄畻鏈轰笂鍕句簡闊崇垎鐨勯鏈轰竴妯′竴鏍凤紱瑕佹敼椋庢牸灏辨敼杩欓噷锛屼笉鐢ㄧ閭ｈ竟鐨勯厤缃€?
     */
    public static final class SonicBoomSettings {
       public boolean enabled = true;
-      /** 触发速度，m/s。原版飞控计算机的默认阈值就是 340（≈ 音速）。 */
+      /** 瑙﹀彂閫熷害锛宮/s銆傚師鐗堥鎺ц绠楁満鐨勯粯璁ら槇鍊煎氨鏄?340锛堚増 闊抽€燂級銆?*/
       public double speedThreshold = 340.0;
       /**
-       * 判定用的平均窗口（tick）。默认 5 = 0.25 秒。
+       * 鍒ゅ畾鐢ㄧ殑骞冲潎绐楀彛锛坱ick锛夈€傞粯璁?5 = 0.25 绉掋€?
        *
-       * <p>服务端物理是一 tick 一跳的，单次采样里可能夹着传送修正、子步跳变、快照成批到达之类的尖峰；
-       * 用时间窗的位移平均就能把尖峰摊掉（340 m/s 的体在 0.25 秒里走 85 格，一个 30 格的尖峰只值
-       * 0.35 马赫），这是「0.5 马赫也响」那一轮问题的根治办法。窗口越短越跟手（破音速那一下更及时），
-       * 越长越稳；尖峰的额外防护（清窗 / 连续两个窗口）不依赖窗口长度。
+       * <p>鏈嶅姟绔墿鐞嗘槸涓€ tick 涓€璺崇殑锛屽崟娆￠噰鏍烽噷鍙兘澶圭潃浼犻€佷慨姝ｃ€佸瓙姝ヨ烦鍙樸€佸揩鐓ф垚鎵瑰埌杈句箣绫荤殑灏栧嘲锛?
+       * 鐢ㄦ椂闂寸獥鐨勪綅绉诲钩鍧囧氨鑳芥妸灏栧嘲鎽婃帀锛?40 m/s 鐨勪綋鍦?0.25 绉掗噷璧?85 鏍硷紝涓€涓?30 鏍肩殑灏栧嘲鍙€?
+       * 0.35 椹但锛夛紝杩欐槸銆?.5 椹但涔熷搷銆嶉偅涓€杞棶棰樼殑鏍规不鍔炴硶銆傜獥鍙ｈ秺鐭秺璺熸墜锛堢牬闊抽€熼偅涓€涓嬫洿鍙婃椂锛夛紝
+       * 瓒婇暱瓒婄ǔ锛涘皷宄扮殑棰濆闃叉姢锛堟竻绐?/ 杩炵画涓や釜绐楀彛锛変笉渚濊禆绐楀彛闀垮害銆?
        */
       public int averageTicks = 5;
-      /** 同一个体两次音爆之间至少隔多少 tick。 */
+      /** 鍚屼竴涓綋涓ゆ闊崇垎涔嬮棿鑷冲皯闅斿灏?tick銆?*/
       public int cooldownTicks = 40;
       /**
-       * 结构件抑制：附近那个更大的体也在超音速时，小的体不响（留给父体）。
+       * 缁撴瀯浠舵姂鍒讹細闄勮繎閭ｄ釜鏇村ぇ鐨勪綋涔熷湪瓒呴煶閫熸椂锛屽皬鐨勪綋涓嶅搷锛堢暀缁欑埗浣擄級銆?
        *
-       * <p>原版靠 `质量 > 1.35x 或 体积 > 1.8x` 认父体，客户端拿不到质量，只留体积这一条。
+       * <p>鍘熺増闈?`璐ㄩ噺 > 1.35x 鎴?浣撶Н > 1.8x` 璁ょ埗浣擄紝瀹㈡埛绔嬁涓嶅埌璐ㄩ噺锛屽彧鐣欎綋绉繖涓€鏉°€?
        */
       public boolean suppressChildBodies = true;
-      /** 超过这个距离（格）的体不响。0.9.3 起默认 768，和气动尾迹的 render_distance 一样远。 */
+      /** 瓒呰繃杩欎釜璺濈锛堟牸锛夌殑浣撲笉鍝嶃€?.9.3 璧烽粯璁?768锛屽拰姘斿姩灏捐抗鐨?render_distance 涓€鏍疯繙銆?*/
       public double maxDistance = 768.0;
       /**
-       * 音效（飞控计算机那一声）只在这么远以内才请求（0.9.3）。
+       * 闊虫晥锛堥鎺ц绠楁満閭ｄ竴澹帮級鍙湪杩欎箞杩滀互鍐呮墠璇锋眰锛?.9.3锛夈€?
        *
-       * <p>视觉要「超视距可见」，但声音没必要在 700 格外还让服务端发一次 payload；
-       * 分开之后：云能看到 768 格，声音还是原来的 256 格。
+       * <p>瑙嗚瑕併€岃秴瑙嗚窛鍙銆嶏紝浣嗗０闊虫病蹇呰鍦?700 鏍煎杩樿鏈嶅姟绔彂涓€娆?payload锛?
+       * 鍒嗗紑涔嬪悗锛氫簯鑳界湅鍒?768 鏍硷紝澹伴煶杩樻槸鍘熸潵鐨?256 鏍笺€?
        */
       public double soundDistance = 256.0;
       /**
-       * 远距离放大：{@code 1 + (distance - distance_min) × distance_scale}，封顶 {@code distance_scale_max}（0.9.3）。
+       * 杩滆窛绂绘斁澶э細{@code 1 + (distance - distance_min) 脳 distance_scale}锛屽皝椤?{@code distance_scale_max}锛?.9.3锛夈€?
        *
-       * <p>和气动尾迹的 {@code puff_distance_scale} 是同一个思路：一个 8 格宽的锥在 700 格外只有几个像素，
-       * 不放大就只剩一个「白点」，放大之后才有轮廓可读。近处（≤ distance_min）完全不动。
+       * <p>鍜屾皵鍔ㄥ熬杩圭殑 {@code puff_distance_scale} 鏄悓涓€涓€濊矾锛氫竴涓?8 鏍煎鐨勯敟鍦?700 鏍煎鍙湁鍑犱釜鍍忕礌锛?
+       * 涓嶆斁澶у氨鍙墿涓€涓€岀櫧鐐广€嶏紝鏀惧ぇ涔嬪悗鎵嶆湁杞粨鍙銆傝繎澶勶紙鈮?distance_min锛夊畬鍏ㄤ笉鍔ㄣ€?
        *
-       * <p>0.14.0：上限 3.5 → **6.0**。3.5 在 800 格刚好到顶，再远就又不长大了；6.0 让 1500 格外
-       * （8 格 → 48 格）还是一个能看见的团 —— 「像气动尾迹那样超远视距可见」需要这一步。
+       * <p>0.14.0锛氫笂闄?3.5 鈫?**6.0**銆?.5 鍦?800 鏍煎垰濂藉埌椤讹紝鍐嶈繙灏卞張涓嶉暱澶т簡锛?.0 璁?1500 鏍煎
+       * 锛? 鏍?鈫?48 鏍硷級杩樻槸涓€涓兘鐪嬭鐨勫洟 鈥斺€?銆屽儚姘斿姩灏捐抗閭ｆ牱瓒呰繙瑙嗚窛鍙銆嶉渶瑕佽繖涓€姝ャ€?
        */
       public double distanceScale = 0.0035;
       public double distanceScaleMax = 6.0;
-      /** 从多少格开始放大（0.9.3）。96 格以内保持真实尺寸。 */
+      /** 浠庡灏戞牸寮€濮嬫斁澶э紙0.9.3锛夈€?6 鏍间互鍐呬繚鎸佺湡瀹炲昂瀵搞€?*/
       public double distanceMin = 96.0;
-      /** 每 tick 最多放几次，防止一整个编队同时破音速把客户端冲垮。多出来的下个 tick 补。 */
+      /** 姣?tick 鏈€澶氭斁鍑犳锛岄槻姝竴鏁翠釜缂栭槦鍚屾椂鐮撮煶閫熸妸瀹㈡埛绔啿鍨€傚鍑烘潵鐨勪笅涓?tick 琛ャ€?*/
       public int maxPerTick = 2;
       /**
-       * 服务端权威时客户端「补云」的等待时间（tick，0.11.1，出厂 10 = 0.5 秒）。
+       * 鏈嶅姟绔潈濞佹椂瀹㈡埛绔€岃ˉ浜戙€嶇殑绛夊緟鏃堕棿锛坱ick锛?.11.1锛屽嚭鍘?10 = 0.5 绉掞級銆?
        *
-       * <p>为什么需要：0.11.0 一收到服务端的 {@code status(authoritative=1)} 就把客户端自己的判定整段关掉，
-       * 服务端只要有一个环节不成立（专用服务器上 Sable 看不到物理体、服务器没更新 mod、包丢了），
-       * 云就**彻底**没有。现在客户端照常测速，只是多等这么久：服务端正常时它的 {@code spawn} 一个 RTT
-       * 就到（≈2~6 tick），这里永远轮不到；服务端没反应时最多晚 0.5 秒，云还是会出现。
+       * <p>涓轰粈涔堥渶瑕侊細0.11.0 涓€鏀跺埌鏈嶅姟绔殑 {@code status(authoritative=1)} 灏辨妸瀹㈡埛绔嚜宸辩殑鍒ゅ畾鏁存鍏虫帀锛?
+       * 鏈嶅姟绔彧瑕佹湁涓€涓幆鑺備笉鎴愮珛锛堜笓鐢ㄦ湇鍔″櫒涓?Sable 鐪嬩笉鍒扮墿鐞嗕綋銆佹湇鍔″櫒娌℃洿鏂?mod銆佸寘涓簡锛夛紝
+       * 浜戝氨**褰诲簳**娌℃湁銆傜幇鍦ㄥ鎴风鐓у父娴嬮€燂紝鍙槸澶氱瓑杩欎箞涔咃細鏈嶅姟绔甯告椂瀹冪殑 {@code spawn} 涓€涓?RTT
+       * 灏卞埌锛堚増2~6 tick锛夛紝杩欓噷姘歌繙杞笉鍒帮紱鏈嶅姟绔病鍙嶅簲鏃舵渶澶氭櫄 0.5 绉掞紝浜戣繕鏄細鍑虹幇銆?
        *
-       * <p>{@code 0} = 立刻自己补（效果≈0.10.0 的纯客户端判定，服务端的云只做追加）；
-       * 调大 = 更信任服务端（比如跨洋服务器 RTT 高、或者想严格用服务端的位姿）。
+       * <p>{@code 0} = 绔嬪埢鑷繁琛ワ紙鏁堟灉鈮?.10.0 鐨勭函瀹㈡埛绔垽瀹氾紝鏈嶅姟绔殑浜戝彧鍋氳拷鍔狅級锛?
+       * 璋冨ぇ = 鏇翠俊浠绘湇鍔＄锛堟瘮濡傝法娲嬫湇鍔″櫒 RTT 楂樸€佹垨鑰呮兂涓ユ牸鐢ㄦ湇鍔＄鐨勪綅濮匡級銆?
        */
       public int fallbackTicks = 10;
       /**
-       * 物理体簇的判定间距（格，0.8.4）。
+       * 鐗╃悊浣撶皣鐨勫垽瀹氶棿璺濓紙鏍硷紝0.8.4锛夈€?
        *
-       * <p>「簇」= 用电机、焊接连成一台机器的那些物理体。客户端拿不到服务端的约束图，所以按几何算：
-       * 两个体的**外接盒间距**不超过这个值就算连在一起（焊接是贴着的 = 0，电机两头也基本贴着）。
-       * 调小能防止两架停得近的飞机被并成一簇（0 = 只并盒子真的重叠的），调大则更宽松。
+       * <p>銆岀皣銆? 鐢ㄧ數鏈恒€佺剨鎺ヨ繛鎴愪竴鍙版満鍣ㄧ殑閭ｄ簺鐗╃悊浣撱€傚鎴风鎷夸笉鍒版湇鍔＄鐨勭害鏉熷浘锛屾墍浠ユ寜鍑犱綍绠楋細
+       * 涓や釜浣撶殑**澶栨帴鐩掗棿璺?*涓嶈秴杩囪繖涓€煎氨绠楄繛鍦ㄤ竴璧凤紙鐒婃帴鏄创鐫€鐨?= 0锛岀數鏈轰袱澶翠篃鍩烘湰璐寸潃锛夈€?
+       * 璋冨皬鑳介槻姝袱鏋跺仠寰楄繎鐨勯鏈鸿骞舵垚涓€绨囷紙0 = 鍙苟鐩掑瓙鐪熺殑閲嶅彔鐨勶級锛岃皟澶у垯鏇村鏉俱€?
        */
       public double clusterLinkDistance = 2.5;
       /**
-       * 结构指纹查找（0.10.0）：调整器调的参数同时按「簇的形状」记一份，于是蓝图保存/放置、
-       * 复制粘贴、拆了重拼之后仍然接得上（UUID 变了，形状没变）。
+       * 缁撴瀯鎸囩汗鏌ユ壘锛?.10.0锛夛細璋冩暣鍣ㄨ皟鐨勫弬鏁板悓鏃舵寜銆岀皣鐨勫舰鐘躲€嶈涓€浠斤紝浜庢槸钃濆浘淇濆瓨/鏀剧疆銆?
+       * 澶嶅埗绮樿创銆佹媶浜嗛噸鎷间箣鍚庝粛鐒舵帴寰椾笂锛圲UID 鍙樹簡锛屽舰鐘舵病鍙橈級銆?
        *
-       * <p>{@code false} = 只按 UUID 记（老行为：蓝图放出来就回落到全局值）。
+       * <p>{@code false} = 鍙寜 UUID 璁帮紙鑰佽涓猴細钃濆浘鏀惧嚭鏉ュ氨鍥炶惤鍒板叏灞€鍊硷級銆?
        */
       public boolean designProfiles = true;
-      /** 「音爆效果调整器」放进哪个创造栏（按资源命名空间匹配，飞控学的物品都在 create_flight_control 下）。 */
+      /** 銆岄煶鐖嗘晥鏋滆皟鏁村櫒銆嶆斁杩涘摢涓垱閫犳爮锛堟寜璧勬簮鍛藉悕绌洪棿鍖归厤锛岄鎺у鐨勭墿鍝侀兘鍦?create_flight_control 涓嬶級銆?*/
       public String adjusterTab = "create_flight_control";
-      /** 锥口半径 = 最大边长 × 这个比例，再夹在 [min_radius, max_radius] 内。 */
+      /** 閿ュ彛鍗婂緞 = 鏈€澶ц竟闀?脳 杩欎釜姣斾緥锛屽啀澶瑰湪 [min_radius, max_radius] 鍐呫€?*/
       public double radiusScale = 0.26;
       public double minRadius = 2.5;
       public double maxRadius = 14.0;
-      /** 全局尺寸倍率（1.0 = 和原版粒子云一样大；0.8.2 起默认 0.75）。 */
+      /** 鍏ㄥ眬灏哄鍊嶇巼锛?.0 = 鍜屽師鐗堢矑瀛愪簯涓€鏍峰ぇ锛?.8.2 璧烽粯璁?0.75锛夈€?*/
       public double sizeMultiplier = 0.75;
-      /** 锥长 = 锥口半径 × 这个比例。 */
+      /** 閿ラ暱 = 閿ュ彛鍗婂緞 脳 杩欎釜姣斾緥銆?*/
       public double lengthScale = 0.78;
       /**
-       * 云雾存活时间的随机下限 / 上限（tick，0.12.0）。
+       * 浜戦浘瀛樻椿鏃堕棿鐨勯殢鏈轰笅闄?/ 涓婇檺锛坱ick锛?.12.0锛夈€?
        *
-       * <p>出厂 60…100 tick = **3…5 秒**：0.12.0 起音爆云是「跨音速瞬间的那一团」——
-       * 破音速时出现，3~5 秒后自己散掉，**即使机体一直保持超音速也不会续命**（0.9.0~0.11.x 是 10~15 秒 +
-       * 超音速无限续命，等于「一直超音速就一直挂着一团云」，那不是音爆云而是发动机尾焰了）。
+       * <p>鍑哄巶 60鈥?00 tick = **3鈥? 绉?*锛?.12.0 璧烽煶鐖嗕簯鏄€岃法闊抽€熺灛闂寸殑閭ｄ竴鍥€嶁€斺€?
+       * 鐮撮煶閫熸椂鍑虹幇锛?~5 绉掑悗鑷繁鏁ｆ帀锛?*鍗充娇鏈轰綋涓€鐩翠繚鎸佽秴闊抽€熶篃涓嶄細缁懡**锛?.9.0~0.11.x 鏄?10~15 绉?+
+       * 瓒呴煶閫熸棤闄愮画鍛斤紝绛変簬銆屼竴鐩磋秴闊抽€熷氨涓€鐩存寕鐫€涓€鍥簯銆嶏紝閭ｄ笉鏄煶鐖嗕簯鑰屾槸鍙戝姩鏈哄熬鐒颁簡锛夈€?
        *
-       * <p>这 3~5 秒里如果机体掉到音速以下，云立刻开始散（{@code dismiss_ticks}，0.5 秒，按不规则区块散完）。
-       * 想回到老行为：把这两个值调回 200/300（但注意续命逻辑已经删掉了，所以仍然是一次性寿命）。
+       * <p>杩?3~5 绉掗噷濡傛灉鏈轰綋鎺夊埌闊抽€熶互涓嬶紝浜戠珛鍒诲紑濮嬫暎锛坽@code dismiss_ticks}锛?.5 绉掞紝鎸変笉瑙勫垯鍖哄潡鏁ｅ畬锛夈€?
+       * 鎯冲洖鍒拌€佽涓猴細鎶婅繖涓や釜鍊艰皟鍥?200/300锛堜絾娉ㄦ剰缁懡閫昏緫宸茬粡鍒犳帀浜嗭紝鎵€浠ヤ粛鐒舵槸涓€娆℃€у鍛斤級銆?
        */
       public int lifetimeMinTicks = 60;
       public int lifetimeMaxTicks = 100;
       /**
-       * 长出时间（tick，0.9.0）：整团云不是一下出现，而是这么久之内**一块一块**长满。
+       * 闀垮嚭鏃堕棿锛坱ick锛?.9.0锛夛細鏁村洟浜戜笉鏄竴涓嬪嚭鐜帮紝鑰屾槸杩欎箞涔呬箣鍐?*涓€鍧椾竴鍧?*闀挎弧銆?
        *
-       * <p>40 tick = 2 秒。太短（&lt; 10 tick）会重新变成「啪一下出现」，太长（&gt; 60）会像在慢慢凝结。
+       * <p>40 tick = 2 绉掋€傚お鐭紙&lt; 10 tick锛変細閲嶆柊鍙樻垚銆屽暘涓€涓嬪嚭鐜般€嶏紝澶暱锛?gt; 60锛変細鍍忓湪鎱㈡參鍑濈粨銆?
        */
       public int growTicks = 24;
-      /** 自然到寿时的散场时间（tick，0.12.0）：20 tick = 1 秒，按不规则区块一块一块掉下去。 */
+      /** 鑷劧鍒板鏃剁殑鏁ｅ満鏃堕棿锛坱ick锛?.12.0锛夛細20 tick = 1 绉掞紝鎸変笉瑙勫垯鍖哄潡涓€鍧椾竴鍧楁帀涓嬪幓銆?*/
       public int shrinkTicks = 20;
       /**
-       * 被驳回（掉到音速以下）时的散场时间（tick，0.12.0）：**比自然到寿快得多**。
+       * 琚┏鍥烇紙鎺夊埌闊抽€熶互涓嬶級鏃剁殑鏁ｅ満鏃堕棿锛坱ick锛?.12.0锛夛細**姣旇嚜鐒跺埌瀵垮揩寰楀**銆?
        *
-       * <p>出厂 10 tick = 0.5 秒 —— 需求是「这期间若飞机掉下音速，音爆云立即消散」，0.5 秒的不规则散开
-       * 既读作「立刻」，又不会像整团瞬间消失那样突兀。0 = 直接整团消失。
+       * <p>鍑哄巶 10 tick = 0.5 绉?鈥斺€?闇€姹傛槸銆岃繖鏈熼棿鑻ラ鏈烘帀涓嬮煶閫燂紝闊崇垎浜戠珛鍗虫秷鏁ｃ€嶏紝0.5 绉掔殑涓嶈鍒欐暎寮€
+       * 鏃㈣浣溿€岀珛鍒汇€嶏紝鍙堜笉浼氬儚鏁村洟鐬棿娑堝け閭ｆ牱绐佸厐銆? = 鐩存帴鏁村洟娑堝け銆?
        */
       public int dismissTicks = 10;
       /**
-       * 出现/消失时区块边缘的软边宽度（0.9.0）。
+       * 鍑虹幇/娑堝け鏃跺尯鍧楄竟缂樼殑杞竟瀹藉害锛?.9.0锛夈€?
        *
-       * <p>0.12 = 阈值上下各 0.12 的过渡带：区块长大/收缩时边界是柔的（硬边会像贴图在开关）。
-       * 调大到 0.25 更朦胧（但「一块一块」会不明显），调到 0.05 边界清楚但会有纸片感。
+       * <p>0.12 = 闃堝€间笂涓嬪悇 0.12 鐨勮繃娓″甫锛氬尯鍧楅暱澶?鏀剁缉鏃惰竟鐣屾槸鏌旂殑锛堢‖杈逛細鍍忚创鍥惧湪寮€鍏筹級銆?
+       * 璋冨ぇ鍒?0.25 鏇存湨鑳э紙浣嗐€屼竴鍧椾竴鍧椼€嶄細涓嶆槑鏄撅級锛岃皟鍒?0.05 杈圭晫娓呮浣嗕細鏈夌焊鐗囨劅銆?
        */
       public double revealBand = 0.12;
-      // ---- 0.13.0：形状每次都不同 + 开局「残块闪一下再合成」----
+      // ---- 0.13.0锛氬舰鐘舵瘡娆￠兘涓嶅悓 + 寮€灞€銆屾畫鍧楅棯涓€涓嬪啀鍚堟垚銆?---
       /**
-       * 形状随机度（0.13.0）：每次音爆的**壳间距抖动、出现/消失图块、时间轴长短**按这个比例随机。
+       * 褰㈢姸闅忔満搴︼紙0.13.0锛夛細姣忔闊崇垎鐨?*澹抽棿璺濇姈鍔ㄣ€佸嚭鐜?娑堝け鍥惧潡銆佹椂闂磋酱闀跨煭**鎸夎繖涓瘮渚嬮殢鏈恒€?
        *
-       * <p>0 = 每次完全一样（0.12.0 的行为，可复现）；1 = 最大随机（出厂）。
-       * 影响的是「这一团长什么样、怎么长出来、怎么散掉」，不改尺寸/寿命区间/浓度。
+       * <p>0 = 姣忔瀹屽叏涓€鏍凤紙0.12.0 鐨勮涓猴紝鍙鐜帮級锛? = 鏈€澶ч殢鏈猴紙鍑哄巶锛夈€?
+       * 褰卞搷鐨勬槸銆岃繖涓€鍥㈤暱浠€涔堟牱銆佹€庝箞闀垮嚭鏉ャ€佹€庝箞鏁ｆ帀銆嶏紝涓嶆敼灏哄/瀵垮懡鍖洪棿/娴撳害銆?
        */
       public double shapeVariety = 1.0;
       /**
-       * 开局「残块闪一下」持续多少 tick（0.13.0）：0 = 关掉（退回 0.12.0 的整团慢慢长）。
+       * 寮€灞€銆屾畫鍧楅棯涓€涓嬨€嶆寔缁灏?tick锛?.13.0锛夛細0 = 鍏虫帀锛堥€€鍥?0.12.0 鐨勬暣鍥㈡參鎱㈤暱锛夈€?
        *
-       * <p>0.13.1 起 12 tick = 0.6 秒（0.13.0 是 8 tick）：残块要**分波次**出现
-       * （1 块 / 2 块 / 3 块，每波间隔 2.6 tick = 130 ms），8 tick 只有 90 ms 间隔，眼睛容易读成一整下。
-       * 这段时间里画的是 {@code flicker_fragments} 块**残缺的锥块**，每块都**长在锥尖上**、随进度往锥口方向延伸
-       * （0.13.2），在 20 Hz 的频率上随机亮/暗（闪烁）；窗口结束时它们消失、
-       * 整团云已经是满的 —— 也就是「先闪出几块残缺的，再组成完整的」。必须远小于 {@code grow_ticks}，
-       * 否则整团云会先长满再被残块盖住。
+       * <p>0.13.1 璧?12 tick = 0.6 绉掞紙0.13.0 鏄?8 tick锛夛細娈嬪潡瑕?*鍒嗘尝娆?*鍑虹幇
+       * 锛? 鍧?/ 2 鍧?/ 3 鍧楋紝姣忔尝闂撮殧 2.6 tick = 130 ms锛夛紝8 tick 鍙湁 90 ms 闂撮殧锛岀溂鐫涘鏄撹鎴愪竴鏁翠笅銆?
+       * 杩欐鏃堕棿閲岀敾鐨勬槸 {@code flicker_fragments} 鍧?*娈嬬己鐨勯敟鍧?*锛屾瘡鍧楅兘**闀垮湪閿ュ皷涓?*銆侀殢杩涘害寰€閿ュ彛鏂瑰悜寤朵几
+       * 锛?.13.2锛夛紝鍦?20 Hz 鐨勯鐜囦笂闅忔満浜?鏆楋紙闂儊锛夛紱绐楀彛缁撴潫鏃跺畠浠秷澶便€?
+       * 鏁村洟浜戝凡缁忔槸婊＄殑 鈥斺€?涔熷氨鏄€屽厛闂嚭鍑犲潡娈嬬己鐨勶紝鍐嶇粍鎴愬畬鏁寸殑銆嶃€傚繀椤昏繙灏忎簬 {@code grow_ticks}锛?
+       * 鍚﹀垯鏁村洟浜戜細鍏堥暱婊″啀琚畫鍧楃洊浣忋€?
        */
       public int flickerTicks = 12;
-      /** 同时闪出几块残缺残块（0.13.0）。6 块 = 3 波（1 / 2 / 3 块，各在自己的方位和时刻出现）。 */
+      /** 鍚屾椂闂嚭鍑犲潡娈嬬己娈嬪潡锛?.13.0锛夈€? 鍧?= 3 娉紙1 / 2 / 3 鍧楋紝鍚勫湪鑷繁鐨勬柟浣嶅拰鏃跺埢鍑虹幇锛夈€?*/
       public int flickerFragments = 6;
       /**
-       * 残块离最终位置的横向散布（0.13.0，单位 = 锥口半径）：出现时散开这么多，随合成进度线性收拢到 0。
+       * 娈嬪潡绂绘渶缁堜綅缃殑妯悜鏁ｅ竷锛?.13.0锛屽崟浣?= 閿ュ彛鍗婂緞锛夛細鍑虹幇鏃舵暎寮€杩欎箞澶氾紝闅忓悎鎴愯繘搴︾嚎鎬ф敹鎷㈠埌 0銆?
        *
-       * <p><b>0.13.2 起出厂 0</b>（0.13.1 是 0.55）：横向「从旁边飞进来」读起来就是「从外沿往内部收」，
-       * 和需求要的「残缺部分从锥尖处形成、向外沿延伸」正好相反。残块现在改为**长在锥尖上、沿轴向外延伸**
-       * （见 {@code SonicCone.fragment}），这个键只在想额外加一点侧向偏移时才用（0.2~0.5 会重新出现「扑过来」的观感）。
+       * <p><b>0.13.2 璧峰嚭鍘?0</b>锛?.13.1 鏄?0.55锛夛細妯悜銆屼粠鏃佽竟椋炶繘鏉ャ€嶈璧锋潵灏辨槸銆屼粠澶栨部寰€鍐呴儴鏀躲€嶏紝
+       * 鍜岄渶姹傝鐨勩€屾畫缂洪儴鍒嗕粠閿ュ皷澶勫舰鎴愩€佸悜澶栨部寤朵几銆嶆濂界浉鍙嶃€傛畫鍧楃幇鍦ㄦ敼涓?*闀垮湪閿ュ皷涓娿€佹部杞村悜澶栧欢浼?*
+       * 锛堣 {@code SonicCone.fragment}锛夛紝杩欎釜閿彧鍦ㄦ兂棰濆鍔犱竴鐐逛晶鍚戝亸绉绘椂鎵嶇敤锛?.2~0.5 浼氶噸鏂板嚭鐜般€屾墤杩囨潵銆嶇殑瑙傛劅锛夈€?
        */
       public double flickerSpread = 0.0;
-      /** 残块的相对不透明度（0.13.0）：0.80 比整团淡一点，闪烁时不会白得刺眼。 */
+      /** 娈嬪潡鐨勭浉瀵逛笉閫忔槑搴︼紙0.13.0锛夛細0.80 姣旀暣鍥㈡贰涓€鐐癸紝闂儊鏃朵笉浼氱櫧寰楀埡鐪笺€?*/
       public double flickerAlpha = 0.8;
       /**
-       * 每块残块占整团云多大（0.13.0，0.1…1.0）：方位跨度 = {@code 2π × 这个 × (0.55…1.0)}。
+       * 姣忓潡娈嬪潡鍗犳暣鍥簯澶氬ぇ锛?.13.0锛?.1鈥?.0锛夛細鏂逛綅璺ㄥ害 = {@code 2蟺 脳 杩欎釜 脳 (0.55鈥?.0)}銆?
        *
-       * <p>0.13.1 起 0.40（≈ 一块 80°~145° 的锥块）。轴向上 0.13.2 改成「从锥尖往外长、最长到锥长的 55%~100%」，
-       * 所以是「残缺」而不是缩小的整团；比 0.45 收一点是为了让三个波次的分界看得出来（一块不会自己盖住半个锥）。
+       * <p>0.13.1 璧?0.40锛堚増 涓€鍧?80掳~145掳 鐨勯敟鍧楋級銆傝酱鍚戜笂 0.13.2 鏀规垚銆屼粠閿ュ皷寰€澶栭暱銆佹渶闀垮埌閿ラ暱鐨?55%~100%銆嶏紝
+       * 鎵€浠ユ槸銆屾畫缂恒€嶈€屼笉鏄缉灏忕殑鏁村洟锛涙瘮 0.45 鏀朵竴鐐规槸涓轰簡璁╀笁涓尝娆＄殑鍒嗙晫鐪嬪緱鍑烘潵锛堜竴鍧椾笉浼氳嚜宸辩洊浣忓崐涓敟锛夈€?
        */
       public double flickerSize = 0.40;
       /**
-       * 服务端每隔多少 tick 给客户端发一次「这团云的世界位姿」（0.14.0，锚点 + 朝向 + 速度）。
+       * 鏈嶅姟绔瘡闅斿灏?tick 缁欏鎴风鍙戜竴娆°€岃繖鍥簯鐨勪笘鐣屼綅濮裤€嶏紙0.14.0锛岄敋鐐?+ 鏈濆悜 + 閫熷害锛夈€?
        *
-       * <p>为什么需要：云是挂在 Sable 物理体上的，而**别人的飞机**在几百格外这个客户端根本拿不到物理体
-       * （Sable 只同步附近的体）→ 没有世界位姿就画不出来，这就是「看不到别人音爆云」的根因。
+       * <p>涓轰粈涔堥渶瑕侊細浜戞槸鎸傚湪 Sable 鐗╃悊浣撲笂鐨勶紝鑰?*鍒汉鐨勯鏈?*鍦ㄥ嚑鐧炬牸澶栬繖涓鎴风鏍规湰鎷夸笉鍒扮墿鐞嗕綋
+       * 锛圫able 鍙悓姝ラ檮杩戠殑浣擄級鈫?娌℃湁涓栫晫浣嶅Э灏辩敾涓嶅嚭鏉ワ紝杩欏氨鏄€岀湅涓嶅埌鍒汉闊崇垎浜戙€嶇殑鏍瑰洜銆?
        *
-       * <p>2 = 10 Hz：340 m/s 的飞机两 tick 飞 34 格，客户端按包里的速度外推（帧内还带 partialTick），
-       * 所以看不出跳动。1 = 每 tick 发（最顺、包量翻倍）；4~6 = 省流量但转弯时会有几格的滞后。
+       * <p>2 = 10 Hz锛?40 m/s 鐨勯鏈轰袱 tick 椋?34 鏍硷紝瀹㈡埛绔寜鍖呴噷鐨勯€熷害澶栨帹锛堝抚鍐呰繕甯?partialTick锛夛紝
+       * 鎵€浠ョ湅涓嶅嚭璺冲姩銆? = 姣?tick 鍙戯紙鏈€椤恒€佸寘閲忕炕鍊嶏級锛?~6 = 鐪佹祦閲忎絾杞集鏃朵細鏈夊嚑鏍肩殑婊炲悗銆?
        */
       public int poseTicks = 2;
-      /** 锥面圆周分段数（我们自己的锥形用它；原版粒子云是夹到 60..68 圈的另一种做法）。 */
+      /** 閿ラ潰鍦嗗懆鍒嗘鏁帮紙鎴戜滑鑷繁鐨勯敟褰㈢敤瀹冿紱鍘熺増绮掑瓙浜戞槸澶瑰埌 60..68 鍦堢殑鍙︿竴绉嶅仛娉曪級銆?*/
       public int segments = 24;
-      /** 音效：基础音量 + 每个最大边长格数加一点，封顶 max_volume。 */
+      /** 闊虫晥锛氬熀纭€闊抽噺 + 姣忎釜鏈€澶ц竟闀挎牸鏁板姞涓€鐐癸紝灏侀《 max_volume銆?*/
       public double baseVolume = 6.0;
       public double volumePerBlock = 0.04;
       public double maxVolume = 10.0;
 
-      // ---- 0.8.0：锥形改用尾迹自己的渲染层画（见 SonicCone），下面是它的外观 ----
+      // ---- 0.8.0锛氶敟褰㈡敼鐢ㄥ熬杩硅嚜宸辩殑娓叉煋灞傜敾锛堣 SonicCone锛夛紝涓嬮潰鏄畠鐨勫瑙?----
       /**
-       * 原版把锥口半径和锥长都乘了 1.1（它 {@code createCloudParticles} 里的 {@code scaledRadius} /
-       * {@code scaledLength}）。保持 1.1 就是「大小和原版一样」。
+       * 鍘熺増鎶婇敟鍙ｅ崐寰勫拰閿ラ暱閮戒箻浜?1.1锛堝畠 {@code createCloudParticles} 閲岀殑 {@code scaledRadius} /
+       * {@code scaledLength}锛夈€備繚鎸?1.1 灏辨槸銆屽ぇ灏忓拰鍘熺増涓€鏍枫€嶃€?
        */
       public double sizeScale = 1.1;
-      /** 锥尖在锚点前方 = 锥长 × size_scale × 这个值（原版 coneOffset 的 0.54）。 */
+      /** 閿ュ皷鍦ㄩ敋鐐瑰墠鏂?= 閿ラ暱 脳 size_scale 脳 杩欎釜鍊硷紙鍘熺増 coneOffset 鐨?0.54锛夈€?*/
       public double apexOffset = 0.54;
-      /** 锥底在锚点后方 = 锥长 × size_scale × 这个值（原版是 -0.46，于是总跨度正好 1.1 个锥长）。 */
+      /** 閿ュ簳鍦ㄩ敋鐐瑰悗鏂?= 閿ラ暱 脳 size_scale 脳 杩欎釜鍊硷紙鍘熺増鏄?-0.46锛屼簬鏄€昏法搴︽濂?1.1 涓敟闀匡級銆?*/
       public double baseOffset = -0.46;
       /**
-       * 整个锥沿锥尖方向前移多少格（0.8.2 起默认 4.0）。
+       * 鏁翠釜閿ユ部閿ュ皷鏂瑰悜鍓嶇Щ澶氬皯鏍硷紙0.8.2 璧烽粯璁?4.0锛夈€?
        *
-       * <p>锚点取的是物理体外接盒中心，而机体、发动机喷口、激波锥其实在重心之前，所以原位置看起来「偏后」。
-       * 这个偏移加在**体局部坐标**里，跟着机体一起转。
+       * <p>閿氱偣鍙栫殑鏄墿鐞嗕綋澶栨帴鐩掍腑蹇冿紝鑰屾満浣撱€佸彂鍔ㄦ満鍠峰彛銆佹縺娉㈤敟鍏跺疄鍦ㄩ噸蹇冧箣鍓嶏紝鎵€浠ュ師浣嶇疆鐪嬭捣鏉ャ€屽亸鍚庛€嶃€?
+       * 杩欎釜鍋忕Щ鍔犲湪**浣撳眬閮ㄥ潗鏍?*閲岋紝璺熺潃鏈轰綋涓€璧疯浆銆?
        */
       public double forwardOffset = 0.0;
-      /** 沿轴向的圈数，越大透明度/颜色的渐变越细。 */
+      /** 娌胯酱鍚戠殑鍦堟暟锛岃秺澶ч€忔槑搴?棰滆壊鐨勬笎鍙樿秺缁嗐€?*/
       public int axialSteps = 10;
-      /** 锥面基础不透明度 0..255（原版粒子的基准就是 118）。0.9.2 起 236 = 浓度翻倍。 */
+      /** 閿ラ潰鍩虹涓嶉€忔槑搴?0..255锛堝師鐗堢矑瀛愮殑鍩哄噯灏辨槸 118锛夈€?.9.2 璧?236 = 娴撳害缈诲€嶃€?*/
       public int alpha = 236;
-      // ---- 0.8.6：锥面浓度分布 + 外部羽化（问题二 / 问题三）----
-      /** 锥尖处（最内）的相对浓度，1.0 = 用 alpha。 */
+      // ---- 0.8.6锛氶敟闈㈡祿搴﹀垎甯?+ 澶栭儴缇藉寲锛堥棶棰樹簩 / 闂涓夛級----
+      /** 閿ュ皷澶勶紙鏈€鍐咃級鐨勭浉瀵规祿搴︼紝1.0 = 鐢?alpha銆?*/
       public double densityApex = 1.0;
-      /** 锥口 / 圆面边缘处（最外）的相对浓度，0.30 = 30%（再低边缘会提前消失，看起来像闪烁）。 */
+      /** 閿ュ彛 / 鍦嗛潰杈圭紭澶勶紙鏈€澶栵級鐨勭浉瀵规祿搴︼紝0.30 = 30%锛堝啀浣庤竟缂樹細鎻愬墠娑堝け锛岀湅璧锋潵鍍忛棯鐑侊級銆?*/
       public double densityMouth = 0.30;
       /**
-       * 羽化层数：由内到外叠几层同轴锥壳。
+       * 缇藉寲灞傛暟锛氱敱鍐呭埌澶栧彔鍑犲眰鍚岃酱閿ュ３銆?
        *
-       * <p>1 = 单层（无过渡的纸片感，0.8.5 及以前就是这样）；4 = 有厚度且边缘柔和（0.9.2 起出厂值）；
-       * 5 以上几何量继续翻倍但肉眼差别不大。
+       * <p>1 = 鍗曞眰锛堟棤杩囨浮鐨勭焊鐗囨劅锛?.8.5 鍙婁互鍓嶅氨鏄繖鏍凤級锛? = 鏈夊帤搴︿笖杈圭紭鏌斿拰锛?.9.2 璧峰嚭鍘傚€硷級锛?
+       * 5 浠ヤ笂鍑犱綍閲忕户缁炕鍊嶄絾鑲夌溂宸埆涓嶅ぇ銆?
        */
       public int featherLayers = 8;
       /**
-       * 羽化宽度：最外层锥口比核心宽多少（0.45 = 45% 的锥口半径，20 格机体约 1.9 格晕边）。
+       * 缇藉寲瀹藉害锛氭渶澶栧眰閿ュ彛姣旀牳蹇冨澶氬皯锛?.45 = 45% 鐨勯敟鍙ｅ崐寰勶紝20 鏍兼満浣撶害 1.9 鏍兼檿杈癸級銆?
        *
-       * <p>0.9.2 从 0.22 加宽到 0.45：光靠「有浓度 → 没浓度」一刀切永远有硬边，
-       * 必须让最外那几级的 alpha 小到看不见，并且把台阶铺在足够宽的径向范围上。
+       * <p>0.9.2 浠?0.22 鍔犲鍒?0.45锛氬厜闈犮€屾湁娴撳害 鈫?娌℃祿搴︺€嶄竴鍒€鍒囨案杩滄湁纭竟锛?
+       * 蹇呴』璁╂渶澶栭偅鍑犵骇鐨?alpha 灏忓埌鐪嬩笉瑙侊紝骞朵笖鎶婂彴闃堕摵鍦ㄨ冻澶熷鐨勫緞鍚戣寖鍥翠笂銆?
        */
       public double featherSpread = 0.35;
-      /** 羽化衰减：外层 alpha 权重的指数（1.5 时四层权重约 0.47 / 0.31 / 0.17 / 0.06）。 */
+      /** 缇藉寲琛板噺锛氬灞?alpha 鏉冮噸鐨勬寚鏁帮紙1.5 鏃跺洓灞傛潈閲嶇害 0.47 / 0.31 / 0.17 / 0.06锛夈€?*/
       public double featherFalloff = 2.0;
       /**
-       * 锥口那条**圆边**的柔化带（0.9.2）：沿轴最后这一段把 alpha 平滑降到 0。
+       * 閿ュ彛閭ｆ潯**鍦嗚竟**鐨勬煍鍖栧甫锛?.9.2锛夛細娌胯酱鏈€鍚庤繖涓€娈垫妸 alpha 骞虫粦闄嶅埌 0銆?
        *
-       * <p>原来 {@code density_mouth = 0.30} 让锥口还留着 30% 的浓度，几何却在 t = 1 处戛然而止，
-       * 于是那条圆形边界是一条硬线（从背后看更明显：视线擦过锥面，边缘那一圈 alpha 叠得最厚）。
-       * 0.18 = 最后 18% 的锥长做淡出（20 格机体约 0.6 格），圆边就化开了。0 = 不淡出（旧观感）。
+       * <p>鍘熸潵 {@code density_mouth = 0.30} 璁╅敟鍙ｈ繕鐣欑潃 30% 鐨勬祿搴︼紝鍑犱綍鍗村湪 t = 1 澶勬垱鐒惰€屾锛?
+       * 浜庢槸閭ｆ潯鍦嗗舰杈圭晫鏄竴鏉＄‖绾匡紙浠庤儗鍚庣湅鏇存槑鏄撅細瑙嗙嚎鎿﹁繃閿ラ潰锛岃竟缂橀偅涓€鍦?alpha 鍙犲緱鏈€鍘氾級銆?
+       * 0.18 = 鏈€鍚?18% 鐨勯敟闀垮仛娣″嚭锛?0 鏍兼満浣撶害 0.6 鏍硷級锛屽渾杈瑰氨鍖栧紑浜嗐€? = 涓嶆贰鍑猴紙鏃ц鎰燂級銆?
        */
       public double rimFade = 0.18;
-      // ---- 0.8.7：锥面「流动」；0.8.9 换成噪声（不再有正弦环带）----
-      /** 流动开关（关掉 = 0.8.6 的静态浓度分布，几何也不再抖）。 */
+      // ---- 0.8.7锛氶敟闈€屾祦鍔ㄣ€嶏紱0.8.9 鎹㈡垚鍣０锛堜笉鍐嶆湁姝ｅ鸡鐜甫锛?---
+      /** 娴佸姩寮€鍏筹紙鍏虫帀 = 0.8.6 鐨勯潤鎬佹祿搴﹀垎甯冿紝鍑犱綍涔熶笉鍐嶆姈锛夈€?*/
       public boolean flowEnabled = true;
       /**
-       * 流动速度：每秒沿**母线**（锥尖 → 底面点）推进几个锥长。
+       * 娴佸姩閫熷害锛氭瘡绉掓部**姣嶇嚎**锛堥敟灏?鈫?搴曢潰鐐癸級鎺ㄨ繘鍑犱釜閿ラ暱銆?
        *
-       * <p>0.8.7/0.8.8 这个键的含义是「每秒扫过几个波长」（4.0），换算成沿锥面推进是
-       * 4.0 / 1.6 = 2.5 个锥长/秒；0.8.9 去掉波长之后直接沿用这个换算结果。
-       * 0.9.2：用户嫌 2.5 太慢 → **7.5**（再快 3 倍）。20 格机体一个锥长 3.04 格 → 约 23 格/秒。
+       * <p>0.8.7/0.8.8 杩欎釜閿殑鍚箟鏄€屾瘡绉掓壂杩囧嚑涓尝闀裤€嶏紙4.0锛夛紝鎹㈢畻鎴愭部閿ラ潰鎺ㄨ繘鏄?
+       * 4.0 / 1.6 = 2.5 涓敟闀?绉掞紱0.8.9 鍘绘帀娉㈤暱涔嬪悗鐩存帴娌跨敤杩欎釜鎹㈢畻缁撴灉銆?
+       * 0.9.2锛氱敤鎴峰珜 2.5 澶參 鈫?**7.5**锛堝啀蹇?3 鍊嶏級銆?0 鏍兼満浣撲竴涓敟闀?3.04 鏍?鈫?绾?23 鏍?绉掋€?
        */
       public double flowSpeed = 7.5;
       /**
-       * 噪声频率：沿锥长方向跨几个噪声格。
+       * 鍣０棰戠巼锛氭部閿ラ暱鏂瑰悜璺ㄥ嚑涓櫔澹版牸銆?
        *
-       * <p>2.6 → 一个 3 格长的锥上有 2.6 个起伏（格宽约 1.2 格），配合 default 的 18 圈采样
-       * 大约 7 个采样/格，既不会糊成一片也不会闪烁。方位向格数由它乘 4 再夹到 [6, 12]。
+       * <p>2.6 鈫?涓€涓?3 鏍奸暱鐨勯敟涓婃湁 2.6 涓捣浼忥紙鏍煎绾?1.2 鏍硷級锛岄厤鍚?default 鐨?18 鍦堥噰鏍?
+       * 澶х害 7 涓噰鏍?鏍硷紝鏃笉浼氱硦鎴愪竴鐗囦篃涓嶄細闂儊銆傛柟浣嶅悜鏍兼暟鐢卞畠涔?4 鍐嶅す鍒?[6, 12]銆?
        */
       public double flowNoiseScale = 2.6;
       /**
-       * 流动幅度：浓度在 {@code [1 - amount, 1 + amount]} 内起伏（均值仍为 1.0，所以不改整体浓度）。
+       * 娴佸姩骞呭害锛氭祿搴﹀湪 {@code [1 - amount, 1 + amount]} 鍐呰捣浼忥紙鍧囧€间粛涓?1.0锛屾墍浠ヤ笉鏀规暣浣撴祿搴︼級銆?
        *
-       * <p>0.9.0 起默认 0.12（0.65…1.35 太抢眼，看着像在水下打灯；±12% 只是「有东西在动」的暗示）。
+       * <p>0.9.0 璧烽粯璁?0.12锛?.65鈥?.35 澶姠鐪硷紝鐪嬬潃鍍忓湪姘翠笅鎵撶伅锛浡?2% 鍙槸銆屾湁涓滆タ鍦ㄥ姩銆嶇殑鏆楃ず锛夈€?
        */
       public double flowAmount = 0.12;
       /**
-       * 几何抖动幅度（0.8.9）：半径与轴向位置各按噪声抖 {@code ±flow_wobble}。
+       * 鍑犱綍鎶栧姩骞呭害锛?.8.9锛夛細鍗婂緞涓庤酱鍚戜綅缃悇鎸夊櫔澹版姈 {@code 卤flow_wobble}銆?
        *
-       * <p>只抖浓度是不够的 —— alpha 的等值线会沿着规则的锥面走，看上去还是一层一层的环。
-       * 0.10 = 半径 ±10%、轴向 ±0.35 个环距，锥的轮廓变成不规则云雾，但整体仍是锥形。0 = 完全规则的锥。
+       * <p>鍙姈娴撳害鏄笉澶熺殑 鈥斺€?alpha 鐨勭瓑鍊肩嚎浼氭部鐫€瑙勫垯鐨勯敟闈㈣蛋锛岀湅涓婂幓杩樻槸涓€灞備竴灞傜殑鐜€?
+       * 0.10 = 鍗婂緞 卤10%銆佽酱鍚?卤0.35 涓幆璺濓紝閿ョ殑杞粨鍙樻垚涓嶈鍒欎簯闆撅紝浣嗘暣浣撲粛鏄敟褰€? = 瀹屽叏瑙勫垯鐨勯敟銆?
        */
       public double flowWobble = 0.10;
-      // ---- 0.8.9：把圆锥内部填满（体积层 + 径向 浅→深→浅）----
+      // ---- 0.8.9锛氭妸鍦嗛敟鍐呴儴濉弧锛堜綋绉眰 + 寰勫悜 娴呪啋娣扁啋娴咃級----
       /**
-       * 体积层数：圆锥内部叠几层半径递减的同轴锥壳。
+       * 浣撶Н灞傛暟锛氬渾閿ュ唴閮ㄥ彔鍑犲眰鍗婂緞閫掑噺鐨勫悓杞撮敟澹炽€?
        *
-       * <p>1 = 关掉体积填充（退回 0.8.8 的「空壳」）；6 = 内部填满且格数不爆；上限 12。
-       * 这是本功能唯一的性能旋钮：顶点数 ≈ 圈数 × 段数 × (体积层 + 羽化层) × 4。
+       * <p>1 = 鍏虫帀浣撶Н濉厖锛堥€€鍥?0.8.8 鐨勩€岀┖澹炽€嶏級锛? = 鍐呴儴濉弧涓旀牸鏁颁笉鐖嗭紱涓婇檺 12銆?
+       * 杩欐槸鏈姛鑳藉敮涓€鐨勬€ц兘鏃嬮挳锛氶《鐐规暟 鈮?鍦堟暟 脳 娈垫暟 脳 (浣撶Н灞?+ 缇藉寲灞? 脳 4銆?
        */
       public int volumeShells = 14;
       /**
-       * 体积层占用多少 alpha 预算（0…0.95）。
+       * 浣撶Н灞傚崰鐢ㄥ灏?alpha 棰勭畻锛?鈥?.95锛夈€?
        *
-       * <p>0.5 = 一半预算给内部、一半留给锥面 + 羽化：总不透明度不变（两张表的权重加起来还是 1.0），
-       * 所以锥不会突然变亮变暗。调大内部更浓、锥面更淡（边缘更虚）；调小则相反。
+       * <p>0.5 = 涓€鍗婇绠楃粰鍐呴儴銆佷竴鍗婄暀缁欓敟闈?+ 缇藉寲锛氭€讳笉閫忔槑搴︿笉鍙橈紙涓ゅ紶琛ㄧ殑鏉冮噸鍔犺捣鏉ヨ繕鏄?1.0锛夛紝
+       * 鎵€浠ラ敟涓嶄細绐佺劧鍙樹寒鍙樻殫銆傝皟澶у唴閮ㄦ洿娴撱€侀敟闈㈡洿娣★紙杈圭紭鏇磋櫄锛夛紱璋冨皬鍒欑浉鍙嶃€?
        */
       public double volumeShare = 0.58;
-      /** 径向浓度曲线的指数：{@code (1 - p²)^falloff}，越大「贴轴心浓、贴锥面薄」的反差越强。 */
+      /** 寰勫悜娴撳害鏇茬嚎鐨勬寚鏁帮細{@code (1 - p虏)^falloff}锛岃秺澶с€岃创杞村績娴撱€佽创閿ラ潰钖勩€嶇殑鍙嶅樊瓒婂己銆?*/
       public double volumeFalloff = 1.5;
-      /** 最内层体积壳的半径倍率（0.10 = 距轴心 10% 的锥口半径，避免在轴心退化成一条线）。 */
+      /** 鏈€鍐呭眰浣撶Н澹崇殑鍗婂緞鍊嶇巼锛?.10 = 璺濊酱蹇?10% 鐨勯敟鍙ｅ崐寰勶紝閬垮厤鍦ㄨ酱蹇冮€€鍖栨垚涓€鏉＄嚎锛夈€?*/
       public double volumeInner = 0.05;
-      /** 锥口处（边缘）的颜色，RGB。 */
+      /** 閿ュ彛澶勶紙杈圭紭锛夌殑棰滆壊锛孯GB銆?*/
       public int[] colorEdge = {226, 235, 238};
-      /** 锥心（中段最浓处）的颜色，RGB。 */
+      /** 閿ュ績锛堜腑娈垫渶娴撳锛夌殑棰滆壊锛孯GB銆?*/
       public int[] colorCenter = {255, 255, 255};
    }
 

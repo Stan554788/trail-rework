@@ -1545,7 +1545,7 @@ Create: Flight Control（`create_flight_control`）的**飞控计算机**装在�
 | `segments` | `24` | 锥面分段（那个 mod 内部会夹到 60..68 圈） |
 | `base_volume` / `volume_per_block` / `max_volume` | `6.0` / `0.04` / `10.0` | 音量曲线（客户端还会乘它自己配置的 1.5） |
 
-两份安装（`<instance A>`、`<instance B>`）的 `config\trail_rework.json` 都已经插入这一块，原文件备份为
+两份安装（`我的战雷`、`我的战雷1.1`）的 `config\trail_rework.json` 都已经插入这一块，原文件备份为
 `trail_rework.json.bak-0.7.0`；不插入也能用（缺这个块就走代码里的默认值）。
 
 ### 27.6 怎么确认它生效
@@ -1600,7 +1600,7 @@ logicalPose / boundingBox / toMojang / position / orientation / rotationPoint / 
 
 ### 27.9 留档
 
-- jar：`dist\trail_rework-0.7.0.jar`，133542 字节，sha256 `390d8511…ecc5b0`，已装进 `<instance A>\mods` 与 `<instance B>\mods`
+- jar：`dist\trail_rework-0.7.0.jar`，133542 字节，sha256 `390d8511…ecc5b0`，已装进 `我的战雷\mods` 与 `我的战雷1.1\mods`
   （两边的 `0.6.5` 已删除）
 - 快照 `dist\versions\0.7.0`；`dist\trail_rework.default.json` 与 handoff 里那份同步更新
 - 默认配置新增 `sonic_boom` 块 + `_notes` 四行说明；`neoforge.mods.toml` 新增两条 **optional** 依赖
@@ -1610,7 +1610,7 @@ logicalPose / boundingBox / toMojang / position / orientation / rotationPoint / 
 - 测试：新增 `SonicBoomTest`（速度窗口、锥体尺寸、滞回、局部坐标逆变换、父体抑制、随包默认值），全套 **18/18 通过**
 - 反射契约：`build\handoff\trail_rework_handoff\tools\check-sonic-contract.ps1` 对着真实 jar 跑通
   （`sable bridge = true` / `cloud bridge = true`，11 条签名全对）
-- **本机单人存档没能进游戏验收**：`<instance A>` 里的存档在加载 Sable 的 sub-level 时崩
+- **本机单人存档没能进游戏验收**：`我的战雷` 里的存档在加载 Sable 的 sub-level 时崩
   （`ServerLevelPlot.load` 里 `Index 65 out of bounds for length 24`）。**已确认与本 mod 无关**——把
   `trail_rework-0.7.0.jar` 改名禁用后，同一个存档用同样的堆栈崩在同一行。真正的画面验收要靠多人服务器
   （那边没有这些坏掉的 plot），或者等 Sable 修存档兼容。
@@ -3577,3 +3577,299 @@ Sable 同步哪些体是它自己的策略（性能取捨），去改它既越�
    非 0 而屏幕还是空的 → 位置/朝向不对（把 `remote=` 和 `server=<… clouds=…>` 一起看）；
 2. `server=<bodies=… clouds=…>`：`clouds=0` 说明服务端连自己的判定都没留下东西；
 3. 服务器和客户端的 jar 必须都是 0.14.0（`pose` 是新动作，老服务端不会发）。
+
+## 四十八、0.15.0：整层尾迹搬进粒子管线（光影渲染修复）+ 互串修复 + 飞控 0.8.5 气动尾迹重新接管
+
+这一轮回答三个长期问题：①开光影时气动尾迹 / 热诱弹 / 音爆云「发亮、像塑料片、不和场景融合」；
+②同种弹不同弹体之间的虚线尾迹互相「织网」；③飞控学（Create: Flight Control）0.8.5 换了气动尾迹实现，
+我们的替换静默失效。
+
+### 48.1 别人是怎么解决的（先看清楚再动手）
+
+把三方实现都反编译对过（`create-fire-control-1.0.5beta3`、`mianbaos_modernwarfare-2.7.1beta4`、
+`create_flight_control-neoforge-0.8.5`），结论一句话：
+
+> **凡是在光影下看着对的尾迹，都是「一个 `Particle` + 粒子精灵图」画的；凡是我们这种自绘 `RenderType` +
+> 自己的 core shader 的，都不对。**
+
+- `create_fire_control`：`BeamMissileParticles`（包一层原版粒子、改 alpha 与尺寸，
+  `PARTICLE_SHEET_TRANSLUCENT`）；`Mianbao` 2.7.1 新增 `MissileExhaustRenderer`：`POSITION_TEX_COLOR` +
+  `missile_exhaust.png` + 自己的 core shader + `IrisApi.isRenderingShadowPass()` 跳过阴影通道 +
+  `AFTER_LEVEL` 用 `MultiBufferSource` 画；身份是**导弹实体 UUID**（`Map<UUID, Track>`）——所以它既不吃错光，
+  也不会互串。
+- `create_flight_control` 0.8.5：`AerodynamicTrailClientEffects` 每 tick 往 `ParticleEngine` 塞一个
+  `TrailBatch` 粒子（`PARTICLE_SHEET_TRANSLUCENT`、`getRenderBoundingBox = AABB.INFINITE`、`tick()` 立刻自删），
+  由 `AerodynamicTrailMesh` 在粒子渲染里一次画完所有尾迹；身份是 `body.getUniqueId() ^ rotl(pos)`，历史按
+  发射器分开存（`AerodynamicTrailHistory` 的 active/detached）——也没有「最近匹配」。
+- 我们自己的 `SmokeRenderType`：`POSITION_COLOR` + 自己的 core shader + `AFTER_TRANSLUCENT_BLOCKS` 用
+  `BufferSource` 画。core shader 确实躲过了 Iris 的程序替换（0.6.4 的功劳），但**代价是它也不在任何光影包的
+  通道里**：吃不到 lightmap、雾、曝光、云的合成顺序，所以开光影时它永远像一张发亮的塑料片。
+
+`PARTICLE_SHEET_TRANSLUCENT` 走 `GameRenderer.getParticleShader()`，Iris 会把它落进粒子通道；
+它的 `begin()` 自带 `depthMask(false)` + 默认混合 + 粒子图集，所以我们只要把顶点写成
+`POSITION_COLOR_TEX_LIGHTMAP`（`DefaultVertexFormat.PARTICLE`）就白拿「光和雾」。
+
+### 48.2 改法：一个粒子画整层（新文件 + 小改动）
+
+| 文件 | 作用 |
+|---|---|
+| `TrailParticles.java`（新） | 注册 `trail_rework:batch`（`SimpleParticleType` 构造器是 `protected` → 子类 `TrailBatchType`），在 `RegisterParticleProvidersEvent` 里拿 `SpriteSet`（`trail_soft` / `trail_flat` 两格），并提供常量 UV 与 `status()`。 |
+| `TrailBatchParticle.java`（新） | 唯一载体：`getRenderType() = PARTICLE_SHEET_TRANSLUCENT`、`getRenderBoundingBox = AABB.INFINITE`（否则整层被视锥剔除）、`tick()` 立刻 `remove()`、`render()` 转给 `TrailRenderer.renderAsParticle`。 |
+| `TrailRenderer` | 新增 `renderAsParticle`、`pumpBatchParticle`、`lightAt`、`setLight`；`vertex(...)` 在粒子管线里补 `.setUv(常量UV).setLight(light)`；`onRenderLevelStage` 在粒子管线生效时直接 `return`（两层不能同时画）。 |
+| `EntityTrailDriver` | 每客户端 tick 末尾调 `TrailRenderer.pumpBatchParticle()`。 |
+| `TrailConfig` | 新增 `render_via_particles`（默认 `true`）；关掉即退回 0.14.0 的自绘路径，方便现场对比。 |
+| `TrailRework` | `ClientOnly` 里 `TrailParticles.register(modEventBus)`。 |
+| 资源 | `assets/trail_rework/particles/batch.json` + `textures/particle/trail_soft.png`（64×64 径向渐隐）、`trail_flat.png`（16×16 纯白）。 |
+
+顶点顺序：`DefaultVertexFormat.PARTICLE` 的元素是 position → color → uv0 → uv2，所以 `vertex(...)` 里必须
+`setColor` → `setUv` → `setLight`（顺序错 `BufferBuilder` 会抛）。坐标空间和原版粒子**完全一致**：顶点写
+「世界坐标 − 相机坐标」，`ModelViewMat` 由粒子通道给成相机旋转，所以 `renderAsParticle` 传的矩阵是
+`new Matrix4f().translation(-camera)` —— 和 0.14.0 那条路径的 `poseStack.translate(-camera)` 等价，
+几何一个字没改。
+
+`lightAt` 用 `LevelRenderer.getLightColor(level, pos)`；每条带子取**最新采样**的位置（音爆云取相机位置，
+云在天上、天光主导），查询失败一律退 `FULL_BRIGHT`，绝不让光照查询把整层吃掉。
+
+副作用一处：旧光晕层是 `NO_DEPTH_TEST`，粒子管线**一定有深度测试**，所以 `star(...)` 里把星点沿「指向相机」
+方向挪 `0.25 + size*0.15` 格，免得被闪光弹自己的模型啃掉半边。
+
+### 48.3 互串：把「离谁近」换成「在谁的尾流轴上」
+
+旧 `EmitterIndex.nearest` 用 3D 距离打分、半径 `max(6, 速度*4)`。编队飞行的两发弹横向只隔两三格，而尾烟是在
+**弹尾后方几格**产生的 —— 「A 弹尾巴上的烟」到 B 弹的 3D 距离常常比到 A 弹本体还近：
+
+- 这颗烟被判给 B → A 的带子少一段（**虚线**）、B 的带子多一段（**织网**）；
+- 被误判成「有主」的粒子还会被 `interceptParticle` 的 `owned` 分支直接吞掉，所以虚线不会自己长回来。
+
+0.15.0 改成三道门，全过才认领（否则交给粒子链那条路）：
+
+1. `along >= -1.5`：烟必须在弹体**后面**；
+2. `along <= max(3, 速度*3)`：太远的烟不是这发的；
+3. `lateral <= max(1.25, 速度*0.35 + 0.6)`：到**尾流轴**（沿速度方向的直线）的垂直距离。
+
+外加朝向门 `axis·velocity >= 0.25`（对头飞的两发弹尾流轴是同一条线，必须排除）。候选之间先比 `lateral`
+再比 `|along − 喷口距离|`，轴线交叉时也只会挑一个、不会来回跳。
+
+### 48.4 飞控 0.8.5：旧接管目标没了，改挂 `sampleCreator`
+
+0.8.5 删掉了 `SonicBoomClientEffects.sampleAerodynamicTrail(long, Vector3d, …)`，换成
+`AerodynamicTrailClientEffects.sampleCreator(ClientSubLevel, Pose3dc, AerodynamicTrailCreatorBlockEntity, long)`，
+并且自己也会画 ribbon（`AerodynamicTrailMesh` + `TrailBatch` 粒子）。`@Pseudo` 的 mixin 在目标类不存在时是
+**静默跳过**的，所以我们的替换「失效但不报错」。
+
+新 mixin `AerodynamicTrailFxMixin`：
+
+- 注入 `sampleCreator` 的 `HEAD` 并 `cancel`（它自己的 `TRAILS` 因此恒空、`hasSmoke` 恒 false，那个
+  `TrailBatch` 粒子根本不会生成 → 不会出现两条气动尾迹）；
+- 用 `@Coerce` + 缓存 `MethodHandle` 读飞控的类（`ClientSubLevel.getUniqueId()`、`Pose3dc.transformPosition`、
+  `AerodynamicTrailCreatorBlock.FACING`、`creator` 的 `length/thickness/alpha/red/green/blue/minSpeed/isActive`），
+  编译期完全不需要飞控的 jar（发布版 `build-trail.ps1` 照旧只吃 MC libraries）；
+- key 复刻它自己的 `trailKey(uuid, pos)`（`msb ^ rotl(lsb,21) ^ rotl(pos.asLong,7)`），所以「一个发射器方块 =
+  一条带子」，在移动的物理体上也不会错位；
+- 发射点用 `pos + 0.5 − facing*0.46875` 再经 `pose` 变换（和它的 `setEmitter` 一致），相位取当帧
+  `partialTick`（它只每 tick 采样一次，相位不带上的话尖端会超前/滞后一 tick）；
+- 旧 mixin `SonicAerodynamicTrailMixin` **保留**（0.8.3 及更老版本仍靠它），目标缺失时静默不生效。
+
+### 48.5 验证与产物
+
+- 编译：41 个源文件、92 个条目；jar `dist\trail_rework-0.15.0.jar` **233457 字节**，sha256
+  `a35fdf0690fc568390a3e15caffe3468aa91eef99ce003255de8b36af9be8a36`。
+- 无头测试：18/18 通过、219 条不变量在范围内（这轮没改数学，`render_via_particles` 只影响绘制路径）。
+- 两份实例 `mods` 已换成 0.15.0；live 配置不用补键（缺省即 `true`）。
+- 快照：`dist\versions\0.15.0\`。
+
+### 48.6 现场判断走到哪条路
+
+1. `/trailrework status` 的 `smoke type:` 行是旧 core shader 的状态；粒子精灵没注册成功时整层自动退回旧路径
+   （观感回到 0.14.0，不会崩）；
+2. 想对比：把 `trail_rework.json` 的 `render_via_particles` 改 `false` 重启，尾迹立刻回到「发亮的自绘层」；
+3. 气动尾迹：`/trailrework status` 的 `aero takeover` 计数在动 = `AerodynamicTrailFxMixin` 挂上了；
+   飞控自己的 ribbon 与我们的不会同时出现（它的 `TRAILS` 被我们清空）。
+
+## 四十九、0.16.0：气动尾迹 / 热诱弹尾迹 / 音爆云搬进火控的导弹尾迹通道
+
+### 49.1 目标
+
+0.15.1 能看见尾迹，但**开光影仍然不兼容**。火控 / 面包的导弹尾迹在光影里是正常的，用户的要求因此很直接：
+不要再各画各的「差不多像」的通道，把我们的三层（气动尾迹、热诱弹尾迹、音爆云）**搬进和它完全一样的那条通道**。
+
+### 49.2 逐项对照（改前 → 改后）
+
+| 项 | 面包 `MissileExhaustRenderer$ExhaustType` | 我们 0.15.1 | 我们 0.16.0 |
+|---|---|---|---|
+| 顶点格式 | `POSITION_TEX_COLOR` | `POSITION_COLOR` | **`POSITION_TEX_COLOR`** |
+| 程序 | 自己的 core shader `missile_exhaust`（`RegisterShadersEvent`） | 自己的 `smoke`（`POSITION_COLOR`） | 自己的 `smoke`（`POSITION_TEX_COLOR`，含 `Sampler0` + 同样的 blend 块） |
+| 贴图 | `textures/effect/missile_exhaust.png`，blur=on / mipmap=off | 无贴图 | `textures/effect/trail_smoke.png`（16×16 纯白），blur=on / mipmap=off，所有顶点取 `(0.5, 0.5)` |
+| 透明 / 剔除 / 深度 | `TRANSLUCENT_TRANSPARENCY`、`NO_CULL`、`LEQUAL_DEPTH_TEST` | 同 | 同 |
+| 写掩码 | `COLOR_WRITE`（不写深度） | 同 | 同 |
+| 阶段 | `RenderLevelStageEvent.Stage.AFTER_LEVEL` | `AFTER_TRANSLUCENT_BLOCKS` | **`AFTER_LEVEL`** |
+| 矩阵 | `pushMatrix().identity()` + `applyModelViewMatrix()`，CPU 侧 `ModelViewMatrix * poses.last().pose()` | GPU modelview 原样 + `poseStack.translate(-camera)` | **GPU modelview 压平成单位阵**，CPU 侧 `event.getModelViewMatrix() * translate(-camera)` |
+| 阴影通道 | `IrisApi.isRenderingShadowPass()` 跳过 | 无 | **同样的反射跳过** |
+| 批次 | `buffers.getBuffer(TYPE)` → `endBatch(TYPE)` | 同 | 同 |
+
+只保留了「不写深度（`COLOR_WRITE`）」这一项我们自己的反色修复，其余全对齐。
+
+### 49.3 为什么顶点格式换了就必须关掉 0.15.0 的粒子路径
+
+`POSITION_TEX_COLOR` 的属性只有 `Position + UV0 + Color`，**没有 UV2（lightmap）**：在这条通道里调
+`vertex.setLight(...)` 是往不存在的属性写数据。粒子路径（`DefaultVertexFormat.PARTICLE`）恰恰必须写 lightmap，
+两条路不能同时是主路径。所以：
+
+- `render_via_particles` 默认改为 `false`（粒子路径保留为兜底，代码没删）；
+- 老配置里的 `"render_via_particles": true` 会被**忽略**：`apply()` 里先看有没有 `flatten_modelview` 键
+  （0.16.0 才有的键），没有就认定是 0.16.0 之前的配置，`renderViaParticles` 强制 false —— 否则升级后
+  用户配置里那行 `true` 会让新通道永远不被选中，等于这轮白改。
+
+### 49.4 改动的文件与函数
+
+| 文件 | 改动 |
+|---|---|
+| `SmokeRenderType.java` | `create()` 加 `setTextureState(TextureStateShard)`（`setAccessible` 反射构造，它是 `protected` 内嵌类）；顶点格式 → `POSITION_TEX_COLOR`；新增 `textured()`；`vanillaShader()` 从 `POSITION_COLOR_SHADER` 换成 `GameRenderer::getPositionTexColorShader`（格式必须对上） |
+| `TrailShaders.java` | `ShaderInstance` 格式 → `POSITION_TEX_COLOR`；新增 `TEXTURE` 常量、`shaderOrVanilla()` 的兜底换成 `getPositionTexColorShader()`、`shadowPass()`（`IrisApi#isRenderingShadowPass` 的 `MethodHandle`，没装 Iris 时 `CHECK == null` → 直接 false） |
+| `smoke.json` | `attributes: Position, UV0, Color`、`samplers: Sampler0`、blend 块补 `srcalpha/dstalpha`（与面包逐字相同） |
+| `smoke.vsh` | 传 `UV0 → texCoord` |
+| `smoke.fsh` | `texture(Sampler0, texCoord) * vertexColor * ColorModulator`，`a <= 0.001` discard |
+| `TrailRenderer.java` | 阶段 → `AFTER_LEVEL`；开头 `TrailShaders.shadowPass()` 早退；`onRenderLevelStage` 只负责矩阵与 try/finally，绘制抽到新的 `drawCameraRelative(...)`；`vertex()` 在 `texturedVertices` 时写 `setUv(0.5, 0.5)`；新增 `texturedVertices` |
+| `TrailConfig.java` | `renderViaParticles` 默认 false + 迁移逻辑；新增 `flattenModelView`（默认 true，`flatten_modelview`） |
+| `trail_rework.default.json` | `render_via_particles: false`、新增 `flatten_modelview: true` + 两行说明 |
+| `TrailCommand.java` | `/trailrework status` 新增一行 `channel: stage=after_level modelview=flattened vertex=position_tex_color particle_fallback=false` |
+| `tools/make_trail_texture.py` | 生成 `textures/effect/trail_smoke.png`（16×16 纯白） |
+
+关于贴图为什么是纯白：这条通道的**几何没有可用的 UV**（顶点是逐 sample 的带状四边形和音爆云的环带网格），
+硬套一张烟团贴图会让每个四边形各自贴一张小图，近看是「一串珠子」。所以取纯白、所有顶点采同一点，
+乘出来是 1 —— 顶点 alpha 的渐变原样保留，观感和 0.14.x 的自绘层完全一致，而通道本身（格式 / 程序 / 状态 /
+阶段 / 矩阵）与火控一模一样。贴图留成真实资源而不是去掉 sampler，是为了以后要换真正的贴图时不用再动 RenderType。
+
+### 49.5 矩阵为什么要压平
+
+改成 `AFTER_LEVEL` 之后，GPU 上的 `ModelViewMat` 是「关卡阶段跑完之后残留的那个」——正常流程里它是相机变换，
+但光影包 / Sodium 在这一步有没有把它还原，是它们各自的实现细节。面包的做法是把 `ModelViewStack` 压成单位阵
+（`pushMatrix().identity()` + `applyModelViewMatrix()`），相机变换改由 CPU 侧的
+`event.getModelViewMatrix()` 承担，绘制完再 `popMatrix()` + `applyModelViewMatrix()` 还原。
+这样「GPU 上此刻是谁的 modelview」与尾迹无关，两条路（有没有光影）走的是同一段代码。
+
+我们保留了一个开关 `flatten_modelview`：`false` 时回到 0.15.1 的行为（GPU modelview 不动、CPU 侧只做
+`translate(-camera)`），万一某个光影包在 `AFTER_LEVEL` 的 modelview 语义和我们预期不同，这是最短的对照实验。
+
+### 49.6 性能
+
+- 顶点数与几何一字未改；
+- 每顶点 24 字节（`POSITION_TEX_COLOR`），比 0.15.x 的粒子路径（`POSITION_COLOR_TEX_LIGHTMAP`, 28 字节）小，
+  比 0.14.x 的无贴图路径（16 字节）大 50%；
+- 一次 `endBatch` = 一个 draw call，与以前一样，但比粒子路径少了每 tick 的粒子对象、每帧的重 tessellate 和
+  粒子队列遍历；
+- 多一次双线性采样（纯白贴图），fill-bound 的机器上最坏几个百分点；
+- 跳过 Iris 阴影通道：省掉整整一遍尾迹几何（音爆云那种体量最明显）。
+
+### 49.7 验证与产物
+
+- 编译：41 个源文件、94 个条目；jar `dist\trail_rework-0.16.0.jar` **236894 字节**，sha256
+  `e79cc3dbfd90e7cfe932bfb7120519eb7fa73042abbb144d83a2b36f56f2c1ff`。
+- 无头测试：18/18 通过、219 条不变量在范围内（这轮只动绘制通道，没碰数学）。
+- 两份实例 `mods` 已换成 0.16.0；老配置不用手改（迁移逻辑见 49.3）。
+- 快照：`dist\versions\0.16.0\`。
+
+### 49.8 现场怎么判断
+
+1. `/trailrework status` 的 `channel:` 行应显示 `stage=after_level modelview=flattened vertex=position_tex_color
+   particle_fallback=false`；`smoke type:` 显示 `ok / shader ok` = 自定义层 + 自定义 core shader 都在；
+2. 日志里应有 `smoke quads use trail_rework:smoke instead of position_color (iris: pack on, shader ok)`；
+3. 尾迹位置若整体偏移/不动 → 把 `flatten_modelview` 改 `false` 重启，那是「GPU modelview 语义」的问题，
+   不是几何的问题；
+4. 若整层尾迹消失 → 先看是不是退到了粒子路径（`particle_fallback=true`），再确认 `render_via_particles`
+   确实没被配置改成 true。
+
+## 五十、0.16.2：专用服务器上「音爆参数写不进蓝图」的修复
+
+### 50.1 现象
+
+专用服务器保存 Sable 蓝图时日志里出现一条 WARN，然后蓝图里一个音爆参数都没有：
+
+```
+[Server thread/WARN] [co.tr.TrailRework/]: [trail_rework] failed to write sonic profiles into the blueprint
+java.lang.RuntimeException: Attempted to load class net/minecraft/client/multiplayer/ClientLevel
+    for invalid dist DEDICATED_SERVER
+    at RuntimeDistCleaner.processClassWithFlags(RuntimeDistCleaner.java:60)
+    at com.trailrework.SonicCluster.membersOf(SonicCluster.java:37)
+    at com.trailrework.SonicBoomServer.profileFor(SonicBoomServer.java:399)
+    at com.trailrework.SableBlueprintAdapter.entryFor(SableBlueprintAdapter.java:241)
+    at com.trailrework.SableBlueprintAdapter.onSave(SableBlueprintAdapter.java:125)
+```
+
+调用链是：蓝图保存 → 适配器要按**簇键**查这个体的音爆参数 → `SonicCluster.membersOf(seed)` 拿
+`SonicBoom.live().values()` 当快照 → `SonicBoom` 是纯客户端类（它自己 import 了 `ClientLevel`）→
+专用服务器上 FML 的 `RuntimeDistCleaner` 直接拦下类加载。
+
+**不是整个服务端兼容没做，而是一条服务端路径顺手拿了客户端的表。** 但它确实是 0.16.0 及更早的真实缺陷，
+而且代价不小：异常被 `SableBlueprintAdapter` 兜住 → 蓝图里没有音爆参数；每保存一个物理体就抛一次异常栈（服务端白白付钱）。
+
+### 50.2 架构约定（这轮重新确认）
+
+超视距可见是这套尾迹的核心，分工必须一直是：
+
+| 谁 | 干什么 |
+|---|---|
+| **服务端** | 读 Sable 物理体快照 → 判超视距音爆触发 → **只发包**（`SonicPayload`：spawn / keep / pose / dismiss / probe / profiles）。不建任何几何、不碰任何渲染类 |
+| **客户端** | 收到包之后自己建云、自己画（`SonicCone` / `SonicBoom` 的绘制全在 `Dist.CLIENT` 初始化的 `ClientOnly` 里），尾迹层也全在客户端 |
+
+蓝图书写是**保存时的一次性动作**，不是每 tick；它不属于渲染，只属于「参数表」。
+
+### 50.3 修复
+
+新增 `ClientBodies`（唯一的客户端物理体入口）：
+
+```java
+static Collection<SableSubLevels.Body> all() {
+   return CLIENT ? SonicBoom.live().values() : List.of();
+}
+static SableSubLevels.Body get(UUID id) { ... }
+```
+
+- 公共代码（`SonicCluster`、`SonicProfiles`、`SonicBoomServer`、`SableBlueprintAdapter`）一律经它取体；
+- 服务端 `CLIENT == false` → 空表 → 「簇 = 它自己」，而**引用 `SonicBoom` 的那一行永远不会被执行**
+  （JVM 的方法符号解析是首次执行时做的，不是类加载时做的），所以 `ClientLevel` 不会出现在常量池的使用路径上；
+- `dist` 的判定是**三档**的，因为无头测试的 JVM 里没有 FML 引导、`FMLEnvironment.dist` 是 `null`：
+  ① 有 `dist` 就用它；② 没有就看 `net.minecraft.client.Minecraft` 能不能加载（无头测试 = 能，算客户端）；
+  ③ 都失败 = 服务端。
+  （0.16.1 的内部构建在无头测试里就是在这里 NPE 的，所以定版是 0.16.2。）
+
+另外两处也跟着改了，都是为了让公共代码**完全不出现** `SonicBoom`：
+
+| 文件 | 改动 |
+|---|---|
+| `SonicCluster` | `boxSeparation` 的数学搬成 `SonicCluster.separation(...)`；`membersOf` / `describe` / `designKeyFor` 改走 `ClientBodies` |
+| `SonicBoom` | `boxSeparation` 变一行委托（保持单一实现，客户端调用点不用改） |
+| `SonicProfiles` | `byDesign` 的 `SonicBoom.live().values()` → `ClientBodies.all()` |
+| `ClientBodies`（新） | 三档 dist 判定 + `all()` / `get()` / `available()` |
+
+**服务端因此反而更快**：保存蓝图从「每个体抛一次异常 + 建栈」变成普通查表；而且快照本来就是服务端拿得到的
+（`SableSubLevels.snapshot(ServerLevel, …)`），于是 `profileForBody` 那条「按几何算簇键」的正路终于能在服务端跑通 ——
+蓝图里的音爆参数是**靠簇键 + 结构指纹查到的**，不再依赖客户端那张 live 表。
+
+静态审计（`javap -c`，扫编译产物的常量池）：
+
+| 类 | `net/minecraft/client` 引用 | `SonicBoom` 引用 |
+|---|---|---|
+| `SonicCluster` | 0 | 0 |
+| `SonicProfiles` | 0 | 0 |
+| `SonicBoomServer` | 0 | 0 |
+| `SableBlueprintAdapter` | 0 | 0 |
+| `SableSubLevels` / `SableSubLevels$Body` | 0 | 0 |
+| `ClientBodies` | 0 | 2（都在 `CLIENT` 分支里） |
+| `SonicNetwork` | 0 | 6（都在 `if (!client) return;` 之后的 `dispatch` 里） |
+
+### 50.4 验证与产物
+
+- 编译：42 个源文件、95 个条目；jar `dist\trail_rework-0.16.2.jar` **237925 字节**，sha256
+  `bd8091af3b327ceb07c67b48a8f79eedc28a433fa2793d87942a5de705590e00`。
+- 无头测试：18/18 通过、219 条不变量在范围内（`SonicBoomTest` 覆盖 `SonicCone.spawn` → `SonicProfiles.forwardFor`
+  → `SonicCluster.membersOf` 这条链，正好是崩掉的那条）。
+- 两份客户端实例 `mods` 已换成 0.16.2；**专用服务器那份也要换**（修复在服务端代码里）。
+- 快照：`dist\versions\0.16.2\`。
+
+### 50.5 服务端怎么确认好了
+
+1. 保存蓝图时那条 `failed to write sonic profiles into the blueprint` **不再出现**；
+2. 蓝图放到新位置后，锥子的大小 / 长度 / 前移量还在（原来是全回默认值）；
+3. 服务端每 20 tick 的 PROBE 日志里 `bodies=` 正常、`blueprint=ok`；
+4. `/trailrework` 是客户端命令，服务端没有；服务端只会在日志里看到它自己的 `server sonic:` 行。

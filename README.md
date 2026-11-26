@@ -7,7 +7,7 @@
 missiles, rockets, flares, aerodynamic control surfaces and sonic booms with alpha-graded ribbons and a
 volumetric cone. Mixin only — no third-party mod jar is modified or bundled. MIT licensed.*
 
-当前版本 **0.14.0**（`dist/trail_rework-0.14.0.jar`）。
+当前版本 **0.16.2**（`dist/trail_rework-0.16.2.jar`）。
 
 > ⚠️ **已知问题（未解决）**：导弹 / 热诱弹尾迹会出现一节一节的虚线、同型弹之间还会互相接线成网状；
 > 联机时别人的音爆云不能稳定超视距看到，而且远近缩放不对（远了看还是一样大）。
@@ -72,23 +72,33 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 
 ### 1.5 它新增了什么
 
-- **渲染层**：`SmokeRenderType`（POSITION_COLOR + QUADS，无贴图、不写深度）+ 自己的 core shader（`TrailShaders`），
-  这样 OptiFine/Iris 不会把尾迹重定向到 `gbuffers_basic`；
+- **渲染层**：`SmokeRenderType`（`POSITION_TEX_COLOR` + QUADS + 自带贴图，不写深度）+ 自己的 core shader（`TrailShaders`）。
+  0.16.0 起这条通道与火控 / 面包的导弹尾迹**逐项对齐**（`AFTER_LEVEL` + 压平 modelview + 跳过 Iris 阴影通道），
+  这样 OptiFine/Iris 既不会把尾迹重定向到 `gbuffers_basic`，又能和其它特效走同一条合成路径；
 - **网络**：一条通道一个包（`action` + NBT），动作 `hello / status / spawn / keep / dismiss / profiles / probe / pose`；
 - **「音爆效果调整器」**：一个带 `custom_data{trail_rework_adjuster:1}` 的铁锭（进 `create_flight_control` 创造栏），
   右键物理体簇打开页面，按**簇**调大小 / 前移 / 锥度 / 浓度 / 顶点，带实时预览；
 - **蓝图兼容**：上述参数随 **sable-photomancy** 蓝图保存/放置走（官方事件 API + 结构指纹兜底，UUID 变了也认得出同一机型）；
 - **命令**：`/trailrework status | trails | debug | sonic | blast <power> | adjuster`；
-- **无头测试**：`tests/` 19 个用例 + 219 条不变量（不需要启动游戏，`run-tests.ps1` 一条命令）。
+- **无头测试**：`tests/` 18 个用例 + 219 条不变量（不需要启动游戏，`run-tests.ps1` 一条命令）。
+
+### 1.7 0.15 / 0.16 的渲染通道改动（一句话版）
+
+- 0.15.0 试过「整层尾迹交给一个 `PARTICLE_SHEET_TRANSLUCENT` 粒子去画」，光影包会接管它，但它的顶点是要 lightmap 的，
+  和现在这条通道的顶点格式互斥 —— 现在它只是兜底（`render_via_particles`，默认关）；
+- 0.16.0 起气动尾迹 / 热诱弹尾迹 / 音爆云全部搬进**火控 / 面包导弹尾迹那条通道**：`AFTER_LEVEL` 阶段、
+  `POSITION_TEX_COLOR`、自己的 core shader、压平 modelview（`flatten_modelview`，可关）；
+- 0.16.2 修掉一个专用服务器上的 dist 泄漏：保存蓝图时曾去读客户端的物理体表，触发
+  `Attempted to load ClientLevel for invalid dist DEDICATED_SERVER`，导致蓝图里没有音爆参数（详见文档第 50 节）。
 
 ### 1.6 它**没有**改变什么
 
-- **不修改、不打包任何第三方 jar**：全部通过 mixin（10 个，`@Pseudo` + `require = 0`）/ 事件 / 反射调用；
+- **不修改、不打包任何第三方 jar**：全部通过 mixin（11 个，`@Pseudo` + `require = 0`）/ 事件 / 反射调用；
 - **不新增方块或物品注册**（调整器只是一个带 NBT 的原版铁锭），不动实体、伤害、物理、合成表；
 - **不强制依赖**：没装 Sable / 飞控 / sable-photomancy / CBC 时，对应那部分自动不生效，模组本体照常加载；
 - **不改别人的 GUI 逻辑**：气动尾迹创建器的界面只**追加**控件（`AeroCreatorScreenMixin` 的 `init` TAIL），原有布局不动。
 
-设计取舍、每一轮的改动原因与实测数字都写在 [`docs/README-trail-rework.md`](docs/README-trail-rework.md)（47 节的改动日志），
+设计取舍、每一轮的改动原因与实测数字都写在 [`docs/README-trail-rework.md`](docs/README-trail-rework.md)（50 节的改动日志），
 架构与「改之前必须看」的约束写在 [`docs/TRAIL_REWORK_HANDOFF.md`](docs/TRAIL_REWORK_HANDOFF.md)，
 还没解决的问题写在 [第 10 节](#10-已知问题未解决)。
 
@@ -104,7 +114,7 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 
 ## 3. 安装
 
-1. 下载 `dist/trail_rework-0.14.0.jar`（或自己构建，见下一节）；
+1. 下载 `dist/trail_rework-0.16.2.jar`（或自己构建，见下一节）；
 2. 丢进 `mods/`；
 3. **服务端也要装同一个 jar**（音爆云是服务端判定 + 下发，客户端单装只能看到自己的）。
 
@@ -115,11 +125,11 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-trail.ps1 `
   -Jdk  "$env:JAVA_HOME" `
   -Libs "C:\Users\<you>\AppData\Roaming\.minecraft\libraries" `
-  -Version 0.14.0
-# -> dist\trail_rework-0.14.0.jar
+  -Version 0.16.2
+# -> dist\trail_rework-0.16.2.jar
 ```
 
-也可以先设环境变量 `MC_LIBS`，然后 `.\build-trail.ps1` 即可。脚本做三件事：`javac` 编译 38 个源文件 →
+也可以先设环境变量 `MC_LIBS`，然后 `.\build-trail.ps1` 即可。脚本做三件事：`javac` 编译 42 个源文件 →
 把 `.class` 和 `resources/` 打进 jar → 打印条目数与字节数。
 
 ## 5. 无头测试（不用开游戏）
@@ -129,7 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1 `
   -Libs "C:\Users\<you>\AppData\Roaming\.minecraft\libraries"
 ```
 
-19 个用例（速度窗口 / 条带几何 / 长度渐变 / 单条带去重 / 音爆锥 / 世界位姿外推 …），
+18 个用例（速度窗口 / 条带几何 / 长度渐变 / 单条带去重 / 音爆锥 / 世界位姿外推 …），
 外加 219 条「不变量」数值区间检查；退出码 0 = 全绿。
 
 ## 6. 配置

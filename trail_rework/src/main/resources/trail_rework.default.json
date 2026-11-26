@@ -2,8 +2,12 @@
     "_readme":  "trail_rework: soft ribbon trails. Edit and save while the game is running to hot-reload.",
     "debug":  false,
     "own_smoke_shader":  true,
+    "render_via_particles":  false,
+    "flatten_modelview":  true,
     "_notes":  [
                    "own_smoke_shader       : draw the trail with trail_rework's own core shader, so OptiFine/Iris cannot reroute it into gbuffers_basic (needs a restart)",
+                   "render_via_particles   : 0.15.0 fallback, draw the whole layer as one PARTICLE_SHEET_TRANSLUCENT particle (off since 0.16.0, the RenderType channel is used instead)",
+                   "flatten_modelview      : 0.16.0, flatten the modelview stack and keep the camera transform on the CPU (the fire control / Mianbao channel); false = 0.15.x behaviour",
                    "debug                  : true = log per-second counters (matched / pushed / particles / suppressed)",
                    "profiles.*.extent_mode : \"time\" = fade after lifetime_ticks, \"length\" = always span max_length blocks",
                    "profiles.*.width_*     : ribbon HALF width at the newest / oldest sample (blocks)",

@@ -1,13 +1,16 @@
 package com.trailrework;
 
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.google.gson.JsonArray;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.MultiBufferSource.BufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
@@ -16,6 +19,7 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
 
 /**
  * Draws every live trail as one continuous, camera facing, alpha graded ribbon.
@@ -36,7 +40,20 @@ public final class TrailRenderer {
    }
 
    public static void onRenderLevelStage(RenderLevelStageEvent event) {
-      if (event.getStage() != Stage.AFTER_TRANSLUCENT_BLOCKS) {
+      // 0.16.0：和火控 / 面包的导弹尾迹同一条通道 —— 关卡画完之后（AFTER_LEVEL）再画，
+      // 那时半透明几何已经全部提交，我们的片元不会被后面的云 / 天气 / 粒子重新覆盖。
+      if (event.getStage() != Stage.AFTER_LEVEL) {
+         return;
+      }
+
+      // Iris 的阴影通道也会重放关卡阶段事件：尾迹在里面再画一遍既多花一遍几何，又把深度写进 shadow map。
+      // 面包的 MissileExhaustShaders.shadowPass() 就是干这个的，这里照抄（没装 Iris 时零开销）。
+      if (TrailShaders.shadowPass()) {
+         return;
+      }
+
+      if (renderThroughParticles()) {
+         // 0.15.0 的退化路径：整层尾迹改由一个粒子在粒子通道里画（光影包才认），这里什么都不用做。
          return;
       }
 
@@ -49,11 +66,37 @@ public final class TrailRenderer {
       Vec3 camera = event.getCamera().getPosition();
       float partial = event.getPartialTick().getGameTimeDeltaPartialTick(false);
       double now = (float)level.getGameTime() + partial;
-      PoseStack poseStack = event.getPoseStack();
-      poseStack.pushPose();
-      poseStack.translate(-camera.x, -camera.y, -camera.z);
+
+      // 0.16.0：把 ModelViewMat 压平成单位矩阵，相机变换改由 CPU 侧的 event.getModelViewMatrix() 承担。
+      // 这样「GPU 上此刻残留的是谁的 modelview」就与尾迹无关了 —— 光影包 / Sodium 在关卡阶段末尾留下的
+      // 任何矩阵都不可能再把尾迹推歪。这一步与面包的 renderExhaust 完全一致。
+      boolean flatten = TrailConfig.flattenModelView();
+      Matrix4fStack modelView = RenderSystem.getModelViewStack();
+      if (flatten) {
+         modelView.pushMatrix().identity();
+         RenderSystem.applyModelViewMatrix();
+      }
+
+      Matrix4f matrix = flatten
+         ? new Matrix4f(event.getModelViewMatrix()).translate((float)(-camera.x), (float)(-camera.y), (float)(-camera.z))
+         : new Matrix4f().translation((float)(-camera.x), (float)(-camera.y), (float)(-camera.z));
+      texturedVertices = SmokeRenderType.textured();
+
+      try {
+         drawCameraRelative(minecraft, level, camera, now, partial, matrix);
+      } finally {
+         if (flatten) {
+            modelView.popMatrix();
+            RenderSystem.applyModelViewMatrix();
+         }
+      }
+   }
+
+   /** 每一层尾迹的实际绘制；顶点坐标是绝对世界坐标，{@code matrix} 负责减去相机位置。 */
+   private static void drawCameraRelative(
+      Minecraft minecraft, ClientLevel level, Vec3 camera, double now, float partial, Matrix4f matrix
+   ) {
       BufferSource buffers = minecraft.renderBuffers().bufferSource();
-      Matrix4f matrix = poseStack.last().pose();
 
       // 烟层：测深度、不写深度。测试让尾迹被地形 / 实体 / Sable 物理体挡住，不写深度让它不自我遮挡、
       // 也不给光影包留一份「尾迹的深度」（Photon 反色的根因）。
@@ -85,7 +128,6 @@ public final class TrailRenderer {
       // 深度写掩码是我们自己关的，不还给后面的阶段（云、天气、粒子）会连累它们。
       RenderSystem.enableDepthTest();
       RenderSystem.depthMask(true);
-      poseStack.popPose();
    }
 
    /** Our own orange flicker at the flare body, replacing the fire control mod's sparkle particles. */
@@ -158,6 +200,11 @@ public final class TrailRenderer {
       }
 
       Vec3 forward = look.normalize();
+      // 粒子管线一定有深度测试（旧的光晕层是 NO_DEPTH_TEST）：把星点朝相机挪十几厘米，免得它被闪光弹
+      // 自己的模型啃掉半边。0.25 格在几十格的视距上根本看不出来。
+      if (uvEnabled) {
+         center = center.add(forward.scale(0.25 + size * 0.15));
+      }
       Vec3 right = forward.cross(new Vec3(0.0, 1.0, 0.0));
       if (right.lengthSqr() < 1.0E-6) {
          right = forward.cross(new Vec3(1.0, 0.0, 0.0));
@@ -925,6 +972,130 @@ public final class TrailRenderer {
    }
 
    private static void vertex(Matrix4f matrix, VertexConsumer consumer, double x, double y, double z, int color, int alpha) {
-      consumer.addVertex(matrix, (float)x, (float)y, (float)z).setColor(color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF, alpha);
+      VertexConsumer vertex = consumer.addVertex(matrix, (float)x, (float)y, (float)z);
+      frameVertices++;
+      vertex.setColor(color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF, alpha);
+      if (uvEnabled) {
+         vertex.setUv(TrailParticles.centerU(), TrailParticles.centerV()).setLight(currentLight);
+      } else if (texturedVertices) {
+         // 0.16.0：POSITION_TEX_COLOR 每个顶点都要 UV0。贴图是 16x16 的纯白块，所有顶点采同一个点，
+         // 乘出来等于 1 —— alpha 依旧来自顶点色，观感和 0.14.x 的自绘层完全一致。
+         vertex.setUv(0.5F, 0.5F);
+      }
+   }
+
+   /** 自定义 RenderType 建成功了吗：没成功时顶点格式是 {@code POSITION_COLOR}，不能写 UV。 */
+   private static boolean texturedVertices;
+
+   // ------------------------------------------------------------ 粒子管线（0.15.0）
+
+   /** 本帧用的 lightmap；粒子管线会把 {@link net.minecraft.client.renderer.LightTexture} 的值写进顶点。 */
+   private static int currentLight = LightTexture.FULL_BRIGHT;
+   /** 粒子管线里顶点要带 UV + lightmap；旧的自绘 RenderType 是 {@code POSITION_COLOR}，写了会抛异常。 */
+   private static boolean uvEnabled;
+
+   static void setLight(int light) {
+      currentLight = light;
+   }
+
+   /** 走粒子管线吗：配置开着、精灵图已经就绪、且这条路径没有在运行时抛过异常。 */
+   static boolean renderThroughParticles() {
+      return !particlesBroken && TrailConfig.renderViaParticles() && TrailParticles.ready();
+   }
+
+   /** 粒子管线抛过一次就整层退回自绘路径：宁可「光影下不好看」，也不能整层尾迹消失。 */
+   private static boolean particlesBroken;
+   /** 本帧写出的顶点数：粒子管线如果一直是 0，说明这条路根本没画东西，得自动退回。 */
+   private static int frameVertices;
+   private static int emptyFrames;
+   private static int particleFrames;
+
+   /**
+    * 每客户端 tick 往 {@code ParticleEngine} 塞一个 {@link TrailBatchParticle}：它活一 tick，画整层尾迹。
+    *
+    * <p>为什么不在渲染事件里塞：{@code ParticleEngine.render} 正在遍历粒子队列时改队列是未定义行为。
+    * tick 末尾塞进去、下一个 tick 的 {@code ParticleEngine.tick} 里它自己 {@code remove()}，于是任何
+    * 时刻都只有一个，且每帧都按当前 {@code partialTick} 重算 —— 这就是三家模组都用过的写法。
+    */
+   public static void pumpBatchParticle() {
+      if (!renderThroughParticles()) {
+         return;
+      }
+
+      Minecraft minecraft = Minecraft.getInstance();
+      ClientLevel level = minecraft == null ? null : minecraft.level;
+      if (level == null) {
+         return;
+      }
+
+      if (TrailStore.view().isEmpty() && !SonicCone.hasAny() && !flareGlowEnabled()) {
+         return;
+      }
+
+      minecraft.particleEngine.add(new TrailBatchParticle(level));
+   }
+
+   private static boolean flareGlowEnabled() {
+      TrailConfig.FlareGlowSettings glow = TrailConfig.flareGlow();
+      return glow != null && glow.enabled;
+   }
+
+   /** 世界坐标处的 lightmap（拿不到就全亮，绝不因为光照查询出错而丢整层尾迹）。 */
+   static int lightAt(ClientLevel level, Vec3 position) {
+      if (level == null || position == null) {
+         return LightTexture.FULL_BRIGHT;
+      }
+
+      try {
+         return LevelRenderer.getLightColor(level, BlockPos.containing(position));
+      } catch (Throwable ignored) {
+         return LightTexture.FULL_BRIGHT;
+      }
+   }
+
+   /** 粒子管线里的唯一绘制入口（{@link TrailBatchParticle#render} 调它）。 */
+   static void renderAsParticle(VertexConsumer consumer, Camera camera, float partial) {
+      Minecraft minecraft = Minecraft.getInstance();
+      ClientLevel level = minecraft == null ? null : minecraft.level;
+      if (level == null) {
+         return;
+      }
+
+      Vec3 cameraPos = camera.getPosition();
+      // 粒子渲染时 ModelViewMat 已经是「相机旋转」，顶点必须是相机相对坐标 —— 和原版粒子一模一样。
+      Matrix4f matrix = new Matrix4f().translation((float)(-cameraPos.x), (float)(-cameraPos.y), (float)(-cameraPos.z));
+      double now = (double)level.getGameTime() + (double)partial;
+      frameVertices = 0;
+      boolean previous = uvEnabled;
+      uvEnabled = true;
+      try {
+         for (TrailStore.Trail trail : TrailStore.view().values()) {
+            if (trail.shadowed()) {
+               continue;
+            }
+
+            TrailStore.Sample head = trail.samples().peekLast();
+            setLight(head == null ? LightTexture.FULL_BRIGHT : lightAt(level, head.renderPosition(now)));
+            renderTrail(matrix, consumer, trail, cameraPos, now, partial);
+         }
+
+         // 音爆云很大，光取相机位置的足够（云在天上，天光主导）
+         setLight(lightAt(level, cameraPos));
+         SonicCone.render(matrix, consumer, cameraPos, SonicBoom.live(), partial);
+
+         setLight(lightAt(level, cameraPos));
+         renderFlareGlows(matrix, consumer, level, cameraPos, now);
+         if (frameVertices == 0 && (!TrailStore.view().isEmpty() || SonicCone.hasAny())) {
+            if (++emptyFrames == 60) {
+               particlesBroken = true;
+               TrailRework.LOGGER.warn("[trail_rework] particle trail path drew nothing for 60 frames, using the self drawn layer");
+            }
+         } else if (frameVertices > 0) {
+            emptyFrames = 0;
+         }
+      } finally {
+         uvEnabled = previous;
+         currentLight = LightTexture.FULL_BRIGHT;
+      }
    }
 }

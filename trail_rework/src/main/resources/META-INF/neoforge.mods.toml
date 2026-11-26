@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="trail_rework"
-version="0.14.0"
+version="0.16.2"
 displayName="Trail Rework"
 authors="local"
 description='''

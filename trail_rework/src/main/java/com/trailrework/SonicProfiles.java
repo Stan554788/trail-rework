@@ -285,7 +285,7 @@ final class SonicProfiles {
          return null;
       }
 
-      String design = SonicCluster.designKey(members, SonicBoom.live().values());
+      String design = SonicCluster.designKey(members, ClientBodies.all());
       if (design == null || "none".equals(design)) {
          return null;
       }

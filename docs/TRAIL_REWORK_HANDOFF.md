@@ -178,19 +178,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\restore-version.ps1 -Versi
 ```powershell
 cd trail_rework_handoff
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-trail.ps1 `
-    -Jdk  "<JDK21>" `
-    -Libs "%USERPROFILE%\.minecraft\libraries"
+    -Jdk  "D:\java21\jdk-21.0.3" `
+    -Libs "F:\航空学\.minecraft\libraries"
 # -> dist\trail_rework-0.2.2.jar   （18 个源文件 -> 38 个条目）
 ```
 
 `-Libs` 指向启动器的 `libraries`（脚本递归收集全部 `.jar`，自动排除 `natives-windows` / `sources` / `javadoc`）。
-`-Jdk` 不传时取 `%JAVA_HOME%`；`-Libs` 必须指定（或设环境变量 `MC_LIBS`）。
+`-Jdk` / `-Libs` 不传时会依次尝试 `%JAVA_HOME%`、`D:\java21\jdk-21.0.3`、`F:\航空学\.minecraft\libraries`。
 
 ### 2.4 无头回归测试
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1 `
-    -Jdk "<JDK21>" -Libs "%USERPROFILE%\.minecraft\libraries"
+    -Jdk "D:\java21\jdk-21.0.3" -Libs "F:\航空学\.minecraft\libraries"
 # 期望：9 个测试全 ok，末行「全部测试通过。」，退出码 0（含 OwnerLinkTest 17 条、BlastScopeTest 10 条断言）
 ```
 

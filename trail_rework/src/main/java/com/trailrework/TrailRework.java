@@ -45,6 +45,7 @@ public final class TrailRework {
          SonicProfiles.init();
          // 尾迹自己的 core shader：不被光影包接管（理由见 TrailShaders 的类注释）
          modEventBus.addListener(TrailShaders::onRegisterShaders);
+         TrailParticles.register(modEventBus);
          // 音爆效果调整器：塞进飞控学那个创造栏 + 右键开调节页 + 鼠标提示
          modEventBus.addListener(SonicAdjuster::onBuildCreativeTab);
          NeoForge.EVENT_BUS.addListener(SonicAdjuster::onMouseButton);

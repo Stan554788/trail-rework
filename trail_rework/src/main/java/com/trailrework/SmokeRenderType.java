@@ -4,9 +4,15 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import java.lang.reflect.Method;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.resources.ResourceLocation;
 
 /**
  * The quad types every trail in this mod is drawn with.
+ *
+ * <p>0.16.0 起这套 RenderType 与火控 / 面包的导弹尾迹通道逐项一致（{@code POSITION_TEX_COLOR} +
+ * 自己的 core shader + {@code textures/effect/trail_smoke.png} + {@code TRANSLUCENT_TRANSPARENCY} +
+ * {@code NO_CULL} + {@code COLOR_WRITE} + {@code LEQUAL_DEPTH_TEST}），差别只剩「不写深度」这一项 ——
+ * 那是我们自己的反色问题修复，尾迹的气动 / 热诱弹 / 音爆云三层全部走这一条。
  *
  * <p>深度处理是这类颜色的全部难点，正确的组合只有一个：
  *
@@ -38,6 +44,7 @@ final class SmokeRenderType {
    private static RenderType smoke;
    private static RenderType glow;
    private static boolean resolved;
+   private static boolean textured;
    private static String failure = "not built yet";
 
    private SmokeRenderType() {
@@ -53,6 +60,18 @@ final class SmokeRenderType {
    static RenderType glow() {
       resolve();
       return glow;
+   }
+
+   /**
+    * 顶点是否要写 UV0（0.16.0）。
+    *
+    * <p>自定义层建成功时顶点格式是 {@code POSITION_TEX_COLOR}，每个顶点都必须有 UV0；
+    * 万一建层失败退到 {@code debugStructureQuads()}（{@code POSITION_COLOR}），写 UV 就是往不存在的属性里塞数据，
+    * 所以那条路上 {@link TrailRenderer} 会跳过 UV。
+    */
+   static boolean textured() {
+      resolve();
+      return textured;
    }
 
    /** {@code "ok"} 或失败原因，加上当前用的 core shader。 */
@@ -81,14 +100,16 @@ final class SmokeRenderType {
    private static void build() throws Exception {
       Class<?> shard = Class.forName("net.minecraft.client.renderer.RenderStateShard");
       Object shader = trailShader(shard);
+      Object texture = textureShard();
       Object transparency = staticField(shard, "TRANSLUCENT_TRANSPARENCY");
       Object cull = staticField(shard, "NO_CULL");
       Object tested = staticField(shard, "LEQUAL_DEPTH_TEST");
       Object untested = staticField(shard, "NO_DEPTH_TEST");
       Object colourOnly = staticField(shard, "COLOR_WRITE");
 
-      smoke = create(SMOKE_NAME, shader, transparency, cull, tested, colourOnly);
-      glow = create(GLOW_NAME, shader, transparency, cull, untested, colourOnly);
+      smoke = create(SMOKE_NAME, shader, texture, transparency, cull, tested, colourOnly);
+      glow = create(GLOW_NAME, shader, texture, transparency, cull, untested, colourOnly);
+      textured = true;
       failure = "ok";
       TrailRework.LOGGER.info(
          "[trail_rework] smoke type {} keeps the depth test and drops the depth write; flare glow {} stays depth free",
@@ -98,7 +119,7 @@ final class SmokeRenderType {
    }
 
    private static RenderType create(
-      String name, Object shader, Object transparency, Object cull, Object depthTest, Object writeMask
+      String name, Object shader, Object texture, Object transparency, Object cull, Object depthTest, Object writeMask
    ) throws Exception {
       Class<?> composite = Class.forName("net.minecraft.client.renderer.RenderType$CompositeState");
       Method builderMethod = composite.getDeclaredMethod("builder");
@@ -107,6 +128,7 @@ final class SmokeRenderType {
       Class<?> builderClass = builder.getClass();
 
       builder = chain(builderClass, builder, "setShaderState", shader);
+      builder = chain(builderClass, builder, "setTextureState", texture);
       builder = chain(builderClass, builder, "setTransparencyState", transparency);
       builder = chain(builderClass, builder, "setCullState", cull);
       builder = chain(builderClass, builder, "setDepthTestState", depthTest);
@@ -128,7 +150,7 @@ final class SmokeRenderType {
 
       create.setAccessible(true);
       return (RenderType)create.invoke(
-         null, name, DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 1536, Boolean.FALSE, Boolean.TRUE, state
+         null, name, DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS, 1536, Boolean.FALSE, Boolean.TRUE, state
       );
    }
 
@@ -174,13 +196,36 @@ final class SmokeRenderType {
       return vanillaShader(shard);
    }
 
-   /** vanilla 的 {@code position_color} 石英；拿不到就返回 null（外层会退到 {@code debugStructureQuads}）。 */
+   /**
+    * vanilla 的 {@code position_tex_color} 石英（顶点格式和我们的一样，所以能寄回来）。
+    *
+    * <p>0.13 之前这里是 {@code POSITION_COLOR_SHADER}；0.16.0 顶点格式换成 {@code POSITION_TEX_COLOR} 之后，
+    * 那个 shader 的 attribute 布局对不上（少了 UV0），必须换成本文件用的同一个格式。
+    */
    private static Object vanillaShader(Class<?> shard) {
       try {
-         return staticField(shard, "POSITION_COLOR_SHADER");
+         return shaderShard(net.minecraft.client.renderer.GameRenderer::getPositionTexColorShader);
       } catch (Throwable error) {
          return null;
       }
+   }
+
+   /** {@code RenderStateShard.ShaderStateShard(Supplier<ShaderInstance>)}：protected 内嵌类，只能反射构造。 */
+   private static Object shaderShard(java.util.function.Supplier<net.minecraft.client.renderer.ShaderInstance> supplier)
+      throws Exception {
+      Class<?> shaderShard = Class.forName("net.minecraft.client.renderer.RenderStateShard$ShaderStateShard");
+      java.lang.reflect.Constructor<?> constructor = shaderShard.getDeclaredConstructor(java.util.function.Supplier.class);
+      constructor.setAccessible(true);
+      return constructor.newInstance(supplier);
+   }
+
+   /** {@code RenderStateShard.TextureStateShard(ResourceLocation, boolean blur, boolean mipmap)}，同样是 protected。 */
+   private static Object textureShard() throws Exception {
+      Class<?> textureShard = Class.forName("net.minecraft.client.renderer.RenderStateShard$TextureStateShard");
+      java.lang.reflect.Constructor<?> constructor
+         = textureShard.getDeclaredConstructor(ResourceLocation.class, boolean.class, boolean.class);
+      constructor.setAccessible(true);
+      return constructor.newInstance(TrailShaders.TEXTURE, Boolean.TRUE, Boolean.FALSE);
    }
 
    private static Object chain(Class<?> builderClass, Object builder, String setter, Object value) throws Exception {

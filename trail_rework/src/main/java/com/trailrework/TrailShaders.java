@@ -1,6 +1,9 @@
 package com.trailrework;
 
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.resources.ResourceLocation;
 import net.neoforged.neoforge.client.event.RegisterShadersEvent;
@@ -41,6 +44,9 @@ import net.neoforged.neoforge.client.event.RegisterShadersEvent;
 public final class TrailShaders {
    /** {@code assets/trail_rework/shaders/core/smoke.json}。 */
    public static final ResourceLocation SMOKE = ResourceLocation.fromNamespaceAndPath(TrailRework.MOD_ID, "smoke");
+   /** {@code assets/trail_rework/textures/effect/trail_smoke.png}：上半是软烟团，下半是纯白块。 */
+   public static final ResourceLocation TEXTURE
+      = ResourceLocation.fromNamespaceAndPath(TrailRework.MOD_ID, "textures/effect/trail_smoke.png");
 
    private static ShaderInstance smoke;
    private static String failure = "not registered yet";
@@ -52,7 +58,7 @@ public final class TrailShaders {
    public static void onRegisterShaders(RegisterShadersEvent event) {
       try {
          event.registerShader(
-            new ShaderInstance(event.getResourceProvider(), SMOKE, DefaultVertexFormat.POSITION_COLOR),
+            new ShaderInstance(event.getResourceProvider(), SMOKE, DefaultVertexFormat.POSITION_TEX_COLOR),
             loaded -> {
                smoke = loaded;
                failure = "ok";
@@ -78,7 +84,48 @@ public final class TrailShaders {
     */
    static ShaderInstance shaderOrVanilla() {
       ShaderInstance registered = smoke;
-      return registered != null ? registered : net.minecraft.client.renderer.GameRenderer.getPositionColorShader();
+      return registered != null ? registered : net.minecraft.client.renderer.GameRenderer.getPositionTexColorShader();
+   }
+
+   /**
+    * 现在是不是 Iris 的阴影通道（{@code shadowRenderPass}）。
+    *
+    * <p>0.16.0：尾迹改到 {@code AFTER_LEVEL} 之后，Iris 的阴影 pass 也会跑到那一层（它自己重放一遍关卡阶段事件），
+    * 尾迹会以「投影物」的身份再画一遍，既多花一遍几何、又把深度写进 shadow map —— 面包的
+    * {@code MissileExhaustShaders.shadowPass()} 就是为这个加的。这里照抄同一套反射：没装 Iris 时
+    * {@code CHECK == null}，直接返回 false，一行开销都没有。
+    */
+   static boolean shadowPass() {
+      MethodHandle check = IrisShadow.CHECK;
+      if (check == null) {
+         return false;
+      }
+
+      try {
+         return (boolean)check.invokeExact();
+      } catch (Throwable error) {
+         return false;
+      }
+   }
+
+   /** 只为了拿 {@code net.irisshaders.iris.api.v0.IrisApi#isRenderingShadowPass()} 的方法句柄。 */
+   private static final class IrisShadow {
+      private static final MethodHandle CHECK = bind();
+
+      private IrisShadow() {
+      }
+
+      private static MethodHandle bind() {
+         try {
+            Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+            Object instance = api.getMethod("getInstance").invoke(null);
+            return MethodHandles.publicLookup()
+               .findVirtual(api, "isRenderingShadowPass", MethodType.methodType(boolean.class))
+               .bindTo(instance);
+         } catch (LinkageError | ReflectiveOperationException ignored) {
+            return null;
+         }
+      }
    }
 
    /** {@code ok} 表示尾迹用的是自己的 shader，否则是失败原因（显示在 {@code /trailrework status}）。 */

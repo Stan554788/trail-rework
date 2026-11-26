@@ -10,6 +10,7 @@
                    "VirtualRocketParticlesMixin",
                    "VirtualRocketVisualsMixin",
                    "SonicAerodynamicTrailMixin",
+                   "AerodynamicTrailFxMixin",
                    "SonicCloudParticleBlockMixin",
                    "SonicBoomCloudPayloadMixin",
                    "TaovRocketTrailMixin",

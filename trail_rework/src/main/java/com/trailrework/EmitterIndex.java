@@ -175,25 +175,60 @@ public final class EmitterIndex {
       return MissileTrailLink.level1ForEntity(best.id());
    }
 
+   /**
+    * 一颗烟到底属于谁：**尾流轴 + 侧向距离**，不是「离谁近」。
+    *
+    * <p>0.15.0 改法（互串根因）：旧版用 3D 距离打分，半径 {@code max(6, 速度*4)}。编队飞行的两发弹横向只隔
+    * 两三格，而尾烟是在弹尾后方几格产生的，所以「A 弹尾巴上的烟」到 B 弹的 3D 距离常常比到 A 弹本体还近 ——
+    * 于是这颗烟被判给 B，A 的带子少一段（虚线）、B 的带子多一段（织网）。横向距离能区分这种事：烟在谁的
+    * 尾流轴上就属于谁，两个平行编队的轴线天然分开。
+    *
+    * <p>判定条件（三道，任何一道不过就不认领，交给粒子链那条路）：
+    * <ul>
+    *   <li>{@code along >= -1.5}：烟必须在弹体**后面**，前面的烟不可能是这发的尾迹；</li>
+    *   <li>{@code along <= max(3, 速度*3)}：太远的烟不是这发的（超视距的尾迹另有 {@link #ownerKeyBehind}）；</li>
+    *   <li>{@code lateral <= max(1.25, 速度*0.35 + 0.6)}：到轴线（沿速度方向的直线）的垂直距离。</li>
+    * </ul>
+    *
+    * <p>候选之间先比侧向距离，再比「离喷口多远」（{@code |along - tail|}），所以轴线交叉时也只会挑一个，
+    * 不会来回跳。
+    */
    private static Entry nearest(double x, double y, double z, Vec3 velocity) {
       Entry best = null;
-      double bestScore = -1.0;
+      double bestLateral = Double.MAX_VALUE;
+      double bestTail = Double.MAX_VALUE;
       Vec3 direction = velocity != null && velocity.lengthSqr() > 1.0E-8 ? velocity.normalize() : null;
       for (Entry entry : ENTRIES) {
-         double radius = Math.max(6.0, entry.speed() * 4.0);
-         double distance = Math.sqrt(entry.position().distanceToSqr(x, y, z));
-         if (distance > radius) {
+         Vec3 to = new Vec3(x - entry.position().x, y - entry.position().y, z - entry.position().z);
+         Vec3 axis = entry.velocity().lengthSqr() > 1.0E-8 ? entry.velocity().normalize() : null;
+         double along;
+         double lateral;
+         if (axis == null) {
+            along = 0.0;
+            lateral = to.length();
+         } else {
+            along = -to.dot(axis);
+            lateral = to.add(axis.scale(along)).length();
+         }
+
+         // 烟在弹体后面，且不能远到像是另一发弹留下的
+         if (along < -1.5 || along > Math.max(3.0, entry.speed() * 3.0)) {
             continue;
          }
 
-         double align = 1.0;
-         if (direction != null && entry.velocity().lengthSqr() > 1.0E-8) {
-            align = Math.max(0.0, entry.velocity().normalize().dot(direction));
+         if (lateral > Math.max(1.25, entry.speed() * 0.35 + 0.6)) {
+            continue;
          }
 
-         double score = align * (1.0 - distance / radius + 1.0E-3);
-         if (score > bestScore) {
-            bestScore = score;
+         // 朝向不一致的（对头飞、交叉飞）直接排除：两发对头时它们的尾流轴也是同一条线
+         if (direction != null && axis != null && axis.dot(direction) < 0.25) {
+            continue;
+         }
+
+         double tail = Math.abs(along - Math.max(1.5, Math.min(10.0, entry.speed() * 1.5)));
+         if (lateral < bestLateral - 1.0E-6 || (Math.abs(lateral - bestLateral) <= 1.0E-6 && tail < bestTail)) {
+            bestLateral = lateral;
+            bestTail = tail;
             best = entry;
          }
       }

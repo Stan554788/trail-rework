@@ -1,4 +1,4 @@
-﻿# ============================================================================
+# ============================================================================
 #  trail_rework  编译 + 打包脚本
 #  用法（在本文件所在目录打开 PowerShell）：
 #      powershell -NoProfile -ExecutionPolicy Bypass -File .\build-trail.ps1
@@ -12,7 +12,7 @@ param(
     # libraries 目录：用 -Libs 或环境变量 MC_LIBS 指定（没有默认值）
     [string]$Libs = $env:MC_LIBS,
     # 输出 jar 的版本号（只影响文件名，不改 neoforge.mods.toml 里的版本）
-    [string]$Version = '0.14.0'
+    [string]$Version = '0.16.2'
 )
 
 $ErrorActionPreference = 'Stop'

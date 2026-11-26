@@ -34,7 +34,18 @@ final class SonicCluster {
 
    /** 用这一帧的物理体快照，求 {@code seed} 所在的簇（按 UUID 字符串排序，第 0 个最小）。 */
    static List<UUID> membersOf(UUID seed) {
-      return members(seed, SonicBoom.live().values(), linkDistance());
+      // 0.16.1：走 ClientBodies 而不是直接 SonicBoom.live() —— SonicBoom 是纯客户端类，
+      // 专用服务器上执行到它就会把 ClientLevel 加载起来（FML 的 RuntimeDistCleaner 会抛）。
+      // 服务端这里拿到的是空表，于是「簇 = 它自己」，正好是服务端能知道的部分。
+      return members(seed, ClientBodies.all(), linkDistance());
+   }
+
+   /** 两个盒子的表面距离（重叠就是 0）；从 {@code SonicBoom} 搬过来的，因为服务端也要算簇。 */
+   static double separation(SableSubLevels.Body first, SableSubLevels.Body second) {
+      double dx = Math.max(0.0, Math.abs(first.cx() - second.cx()) - (first.sx() + second.sx()) * 0.5);
+      double dy = Math.max(0.0, Math.abs(first.cy() - second.cy()) - (first.sy() + second.sy()) * 0.5);
+      double dz = Math.max(0.0, Math.abs(first.cz() - second.cz()) - (first.sz() + second.sz()) * 0.5);
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
    }
 
    /** 纯函数版本（无头测试直接调）。 */
@@ -79,7 +90,7 @@ final class SonicCluster {
                continue;
             }
 
-            if (SonicBoom.boxSeparation(body, other) <= link) {
+            if (separation(body, other) <= link) {
                seen.add(other.id());
                queue.add(other.id());
             }
@@ -119,7 +130,7 @@ final class SonicCluster {
 
       double largest = 0.0;
       for (UUID member : members) {
-         SableSubLevels.Body body = SonicBoom.live().get(member);
+         SableSubLevels.Body body = ClientBodies.get(member);
          if (body != null) {
             largest = Math.max(largest, body.largest());
          }
@@ -250,7 +261,7 @@ final class SonicCluster {
    /** 当前这一帧、{@code seed} 所在簇的结构指纹（读不到体时是 {@code "none"}）。 */
    static String designKeyFor(UUID seed) {
       List<UUID> members = membersOf(seed);
-      return designKey(members, SonicBoom.live().values());
+      return designKey(members, ClientBodies.all());
    }
 
    /** 圆整到 0.1 并消掉 -0.0（否则 0 和 -0 会拼出两个不同的指纹）。 */
