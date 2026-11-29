@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="trail_rework"
-version="0.16.2"
+version="0.21.12"
 displayName="Trail Rework"
 authors="local"
 description='''
@@ -27,6 +27,148 @@ Since 0.13.2 every fragment is anchored at the cone tip and grows outward toward
 any more, flicker_spread defaults to 0), and the whole cloud fills in from the tip outward as well.
 Since 0.8.4 a "sonic boom adjuster" (an iron ingot tagged with custom_data, added to the flight control
 creative tab) opens a per-cluster page where cloud size, forward offset and a live preview can be tuned.
+Since 0.17.1 every countermeasure (flare) trail carries a real identity: the flare proxy entity is captured at
+the generation point (CountermeasureIdentityMixin -> CountermeasureFeed), so one flare is always one ribbon and
+two flares of one burst can never swap ribbons (no more back and forth) or merge into one track. Without an
+identity (unknown fire control build) each flare sample becomes its own short ribbon instead of a shared guess.
+No other trail layer is touched by this.
+Since 0.18.0 the sonic boom adjuster has a cloud HEIGHT slider (world Y offset, +-32 blocks) next to the forward
+offset, and the factory cloud density is doubled (1.0 -> 2.0, slider top 3.0 -> 6.0; old saved profiles whose
+density was still the old factory value migrate to the new one). The adjuster preview now anchors on the body's
+pose origin like the server does (it used to use the bounding box centre, which drew the preview ~5 blocks ahead
+of the real cloud), and the whole panel is drawn at 0.5x on the right half of the screen.
+Since 0.19.0 the two patches from BEFORE the adjuster existed are deleted: sonic_boom.size_multiplier (0.8.2's
+"shrink the cone to 0.75x") and sonic_boom.forward_offset (0.8.2's "shift the cone 4 blocks forward"), plus the
+hard coded 4.0 fallback that SonicProfiles still carried. The factory cloud is now exactly the original particle
+cloud - radius = clamp(largest * 0.26, 2.5, 14), no global scale, no global shift - and size / forward / height /
+taper / density come from the adjuster alone (per cluster, factory 1.00 / 0.0 / 0.0 / 0.5 / 2.0). Old configs
+that still contain those two keys keep loading, the keys are simply ignored.
+Since 0.19.1 the adjuster preview also gets sonic_boom.preview_forward_bias (default 2.0 blocks along the cone
+axis). The real cloud reads about two blocks ahead of its anchor while it assembles out of the tip, so a preview
+drawn exactly on the anchor looked like it sat behind the real cloud; the bias is added to the PREVIEW only
+(spawn / the server packet / the blueprint NBT / the per-cluster profile never read it, nothing is saved).
+Since 0.20.0 the flare trail dissolves by spreading instead of being erased: the ribbon widens and the puffs grow
+up to 3x their own size (dissolve_spread / puff_dissolve_growth = 2.0) while both fade and drift in colour, and the
+puff sizes are far less uniform (puff_size_jitter + puff_clump make whole groups of blobs big or small), so the plume
+reads as a bumpy cloud rather than a smooth tube. Every key is inert at 0, so the missile / rocket / aero profiles are
+untouched.
+Since 0.20.1 the aerodynamic trail no longer glows: it copies the generator block colour (white by default) and our
+ribbons are unlit, so it read as a light source. profiles.aero.brightness = 0.62 dims the RGB (1.0 = unchanged,
+every other profile leaves it at 1.0), and the block alpha can no longer overdrive the ribbon past its own alpha_max
+(that old x2.16 was what pushed it to fully opaque white).
+Since 0.20.2 an aerodynamic trail creator can pull smoke ("smoker", la yan qi): a per generator switch in the
+trail creator GUI turns the smooth uniform cone into billowing smoke - the ribbon's own width wanders around the
+gradient (ribbon_wobble), uneven puff clumps are added on top of it (puff_*), and the tail dissolves by spreading
+(dissolve_spread / puff_dissolve_growth / dissolve_color_rgb) exactly like the flare trail since 0.20.0. The smoker
+block is read ON TOP OF the base profile (aerodynamic.profile), so the shape the block owns - pointed nose,
+thickening tail, widths, colours, lifetime - cannot change; only detail is added. The switch is stored per emitter
+(trail key = sub level uuid ^ block pos) by AeroSmoker, which finds the generator block entity itself because the
+client side menu of that block carries no position, so the toggle lands on the generator you aim at and follows it
+in flight. Inert for every other trail: ribbon_wobble defaults to 0 and every puff / dissolve key defaults to the
+value the profile already had.
+Since 0.20.3 the smoker's smoke is literally the flare's smoke: every key that describes the puffs and the dissolve
+is copied from profiles.flare verbatim (density 3 per sample, absolute puff sizes 0.7..3.8 blocks, spread 1.0 with
+1.5 growth, jitter / clump, spreading dissolve to 3x with the colour drift), and puff_size_fraction /
+puff_width_fraction stay 0 so nothing scales them down. What still comes from the base profile is only the shape:
+the pointed nose, the 40 block length gradient, the widths, the density curve, the lifetime and the colour - so the
+trail is a normal aerodynamic cone that pulls a full flare sized smoke cloud. The one key the flare does not have
+is ribbon_wobble, which keeps the smoke line itself lumpy.
+Since 0.20.4 the smoke diffuses over TIME instead of over the length the trajectory dragged out, in both modes:
+profiles.*.ramp_ticks ramps the width / density on a sample's age (8 ticks = 0.4 s, which is exactly the old 40
+block cone at 5 blocks/tick) instead of on blocks behind the emitter, and the puffs' own dissolve now runs on age
+too (it used to follow the gradient parameter, which on a length graded ribbon meant "how far behind the emitter"
+- that is why the smoke swelled over the first 40 blocks and then stopped). The spread was cut from 3x to 1.5x
+(dissolve_spread / puff_dissolve_growth 0.5; profiles.aero's own 1.8 -> 0.5 as well), profiles.aero.ramp_exponent
+went 2 -> 0.8 so the generatrix bulges OUTWARD (convex: the plume swells out quickly behind the nozzle and then
+creeps to full width, instead of a funnel that only opens far behind), and profiles.*.ribbon_alpha (1 = unchanged)
+lets the smoker draw its band at half alpha (0.5), so the trail reads as puffs rather than as a band.
+Since 0.20.5 the smoker's cloud is continuous instead of a row of clusters: every sample used to put its whole
+puff group on its own point, and samples arrive once per game tick, so at flying speed the smoke was a chain of
+clumps with holes one tick of travel wide in between - and each clump popped into existence at full size twenty
+times a second, which is what read as a slideshow. Now a group is spread along the segment that sample closes,
+each puff takes the age of its own spot, and profiles.*.puff_fade_ticks (0 = off, smoker 6) fades a puff in and
+out again inside a few ticks, scaling it from 60% size while it appears. The puff drawing was also made
+allocation free (no Vec3 per sector per blob), which removes tens of thousands of short lived objects per frame
+and with them the stutter.
+Since 0.20.6 the smoker's blobs are small and dense instead of big and sparse: the size band goes 0.45..1.5 blocks
+(was the flare's 0.7..3.8), the per blob jitter and the per sample clump drop to 0.35/0.35 (their product was what
+made a few blobs huge), the growth towards the tail is 0.5 instead of 0.9, the scatter 0.6 instead of 1.0 and
+puff_step 1.3 instead of 2.0, so there are more and closer groups. profiles.flare keeps its own numbers. And
+/trailrework status now prints the running mod version, so "did the new jar actually load?" is one command away
+(the trail is drawn 100% on the client, the server jar only decides the sonic boom packets).
+Since 0.20.7 the smoker is five times denser (puff_step 0.26 = one blob every quarter block, the per segment cap
+goes 8 -> 48) and its field is laid out per FRAME instead of per game tick: the puffs used to stop at the newest
+sample, which at speed is up to a whole tick of travel behind the aircraft, and a whole band of new blobs then
+appeared at once twenty times a second. The live tip between the newest sample and the emitter is now a sample of
+its own, so every frame the puff field is filled right up to the interpolated tip, and profiles.*.puff_fade_blocks
+(0 = old behaviour) measures the birth fade in blocks behind that tip instead of in ticks, so the smoke starts a
+fixed short way behind the emitter at any speed (smoker: 2 blocks, while the 6 tick fade still handles the death).
+The server is untouched: the whole field is still derived from the client's own samples.
+Since 0.20.8 the blobs stop looking like identical hexagons: profiles.*.puff_shape (0 = off, smoker 1.0) rotates each
+fan, squashes it on two independent billboard axes, moves its inner ring ratio and pushes every vertex around in
+angle and radius - all from the blob's own hash, so one blob keeps its silhouette for its whole life (no flicker)
+while no two blobs in a plume share a shape. At 0 every factor collapses to the old regular fan, so the missile and
+flare clouds are bit for bit unchanged.
+Since 0.20.9 the smoke tip glides onto the generator instead of stepping: the aero trail is sampled once per
+client tick and the pose behind it only advances at the body's own update rate, so the raw tip landed in jumps
+and read as a blinking point. The drawn tip is now a critically damped follower fed with the emitter velocity
+(tip_smooth_ticks, default 1.5 ticks = 75 ms; 0 = old behaviour), so constant motion is followed with no lag
+while a jump is spread over that time constant, and it is never allowed behind the newest sample.
+Since 0.21.0 the far field is drawn with less geometry, without changing what it looks like: profiles.*.puff_lod_start
+(default 192 blocks, 0 = off) thins the puff field and lengthens the ribbon resampling with distance, and the
+blobs grow with the spacing so coverage stays the same (nothing changes at all inside that distance). Ribbon segments
+whose both ends have faded below alpha 4 are no longer submitted, which is most of a long plume's tail. A smoker's
+emission point also sits one block further back than the plain aerodynamic offset (aerodynamic.smoker.trail_offset_extra).
+Since 0.21.2 an aerodynamic / smoker trail is glued to its generator the same way Create: Flight Control's own trail is:
+the emitter is stored in the body's local space and the drawn tip is re-evaluated every frame from
+renderPose(partialTick), so at 17 blocks per tick the tip sits exactly on the generator and moves along one
+continuous path instead of jumping once per tick. The per tick velocity extrapolation (and the 0.20.9 tip spring on
+this path) is now only the fallback used when the body or its pose is not available.
+Since 0.21.3 a smoker's blobs are laid out on a fixed arc grid instead of per sample segment: one blob every
+puff_step blocks measured from the start of the ribbon, so a blob keeps its position, shape, size and offsets for
+its whole life and only its fade changes. The old per segment tiling re-laid out the whole group whenever a sample
+arrived and reshuffled the live head band on every frame, which read as a head that blinks once per tick - no tip
+smoothing could fix that. The smoker also ships 2/5 the blob count and twice the top of its size band (0.45..3.0 blocks every 0.65
+blocks, was 0.45..1.5 every 0.26): fewer, fatter puffs, the same amount of smoke. The smallest blob stays at 0.45. Since 0.21.5 the new key puff_size_band (smoker: 1.0) holds the whole size band back until the plume has finished thickening: a blob is born at puff_size_min and only the smoke dragged further behind the emitter reaches the big end of the band, so the widening part of the trail stays fine grained while the tail opens up into clouds.
+Since 0.21.6 the aero / smoker history is appended one tick late, which is the other half of what Create: Flight
+Control does (its Trail.sample appends this.previous while renderPose(partialTick) lerps lastPose into
+logicalPose). The tip is drawn from renderPose(partialTick), i.e. it is still on its way to the position the
+generator reports for this tick, so appending that capture immediately left the newest sample up to a whole tick
+of travel IN FRONT of the tip: the head piece ran backwards over ground the ribbon already covered, its length
+was one tick of travel (so it grew with speed and made the front look like it was laid down in pieces), and the
+zero point of every "blocks behind the emitter" gradient jumped back one tick of travel twenty times a second.
+Now the capture is held for one tick (TrailStore.SampleLag, flushed when the generator stops) and those gradients
+are measured from the tip's own arc (Live.arc). Every other producer is bit for bit unchanged.
+Since 0.21.7 the first capture of a lagged ribbon is appended immediately and the store's stale trail cleanup
+spares a trail that was sampled within the last tick. A lagged history is empty for one tick, and the cleanup
+(`!attached && samples.isEmpty()` - a trail creator's key is never in the entity set) removed such a trail every
+single tick, so a 0.21.6 plume could be created and thrown away forever and never draw anything.
+Since 0.21.8 the aero / smoker cone is a rigid shape: the widening profile runs on the DISTANCE behind the drawn
+tip (ramp_ticks 0, ramp_length 40 = 40 blocks at any speed) instead of on the sample's age, so the taper and the
+axial length of the cone no longer change when the aircraft accelerates, decelerates or stops - a stopped
+generator keeps exactly the shape it had and only then spreads and fades out (dissolve_spread, from
+life_fade_start). Both emission points also sit exactly on the generator now (aerodynamic.trail_offset 0 and
+aerodynamic.smoker.trail_offset_extra 0; the glued tip made the old 4+1 block back-off unnecessary).
+Since 0.21.9 the trail creator's own opacity slider drives our smoke one to one. The block stores 0..255 and its
+GUI shows 0..100%, so aerodynamic.reference_alpha is 255 now: alpha/255 is the multiplier on the profile's
+alpha_max, the whole slider is linear and monotonic, 0% switches the trail off, 30% really is 30%. The old 118
+(= 46% on the slider) clamped everything from 46% upwards to 1.0x, which is why the slider looked dead. A scale
+of 0 now skips the geometry instead of drawing invisible quads.
+Since 0.21.10 a trail offset may be negative, which moves the emission point FORWARD along the heading: the smoker
+sits at aerodynamic.smoker.trail_offset_extra = -1.0, i.e. its smoke starts one block in front of the generator
+(the plain aerodynamic trail stays at 0). Both the sample point and the glued tip use the same signed offset, so
+the tip is still glued frame by frame.
+Since 0.21.11 the tip is no longer nearly transparent and the smoke reads as many small lumps instead of a few big
+ones. head_alpha_fraction (the alpha at zero blocks behind the emitter, as a fraction of alpha_max) is 0.45 for the
+aerodynamic trail and 0.58 for the smoker (it was 0.12, i.e. an alpha of 14 out of 120), and the curve from the tip
+to the back is strictly monotone: 54 -> 120 over the first ramp_length blocks. The smoker also gets the two new
+keys puff_small_chance (0.7) and puff_small_size (0.5): a station may spawn one extra small blob, but only inside
+puff_lod_start, where the station count is bounded by puff_lod_start / puff_step, so a long plume spends no extra
+vertices in the far field. Its birth fade is 1.2 blocks now, so the smoke is nearly solid right behind the tip.
+Since 0.21.12 the aerodynamic.smoker block falls back to the one in the shipped default config when the user's
+config does not have it. A config file written before 0.20.2 (kept across mod updates) made the smoker look
+"disabled" in the trail creator GUI, because the whole block - and with it the derived profile - was missing; now
+the feature is available with the shipped numbers, and the log says once that the file is older than the mod.
 '''
 
 [[mixins]]

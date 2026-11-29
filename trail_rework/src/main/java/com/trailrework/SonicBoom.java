@@ -112,7 +112,7 @@ final class SonicBoom {
          radius,
          length,
          life,
-         data.contains("density") ? data.getDouble("density") : 1.0,
+         data.contains("density") ? data.getDouble("density") : SonicProfiles.DENSITY_DEFAULT,
          data.contains("seed") ? data.getInt("seed") : 0
       );
 
@@ -564,7 +564,7 @@ final class SonicBoom {
       return SonicRules.release(speed, threshold);
    }
 
-   /** 锥口半径：最大边长 × 比例，夹在 [min, max]，再乘全局倍率。 */
+   /** 锥口半径：最大边长 × 比例，夹在 [min, max]（0.19.0 起不再乘任何全局倍率，见 {@link SonicRules#radiusFor}）。 */
    static double radiusFor(double largest, TrailConfig.SonicBoomSettings settings) {
       return SonicRules.radiusFor(largest, settings);
    }
@@ -604,7 +604,10 @@ final class SonicBoom {
          return false;
       }
 
-      if (!SableSubLevels.toLocal(body.pose(), body.cx(), body.cy(), body.cz(), ANCHOR)) {
+      // 0.18.0：锚点和真实（服务端权威）那条路完全一致 —— 位姿位置（rotationPoint 的世界位置），
+      // 不再是包围盒中心；否则「预览 / 兜底 / 服务端」三条路会在机身前后差几格。
+      double cloudHeight = SonicProfiles.heightFor(body.id(), settings.heightOffset);
+      if (!SableSubLevels.toLocal(body.pose(), body.x(), body.y() + cloudHeight, body.z(), ANCHOR)) {
          return false;
       }
 

@@ -18,11 +18,18 @@ import net.neoforged.fml.loading.FMLPaths;
  * 0.8.4：**每个物理体簇自己的音爆云参数**（大小 + 前移 + 锥度 + 浓度 + 预览朝向）。
  *
  * <p>全局配置 {@code config/trail_rework.json → sonic_boom} 里那几个值是所有物理体的出厂设置；
- * 这个文件存的是「用调整器改过的那几个簇」：
+ * 这个文件存的是「用调整器改过的那几个簇」。
+ *
+ * <p><b>0.19.0：音爆云的形状只由这里（也就是只由调整器）决定。</b>全局配置里那两个「调整器出现之前」
+ * 的补丁键已经删除：{@code size_multiplier}（0.8.2 的「整体缩到 0.75 倍」）和 {@code forward_offset}
+ * （0.8.2 的「前移 4 格」）。删掉之后出厂就是原版那条公式 —— 半径 {@code clamp(最大边长 × 0.26, 2.5, 14)}、
+ * 没有全局倍率、没有全局前移 —— 于是「调整器里 1.00 / 0.0」正好等于初版音爆云的样子。
  * <ul>
- *   <li>{@code size}：在 {@code radius_scale / min_radius / max_radius / size_multiplier} 算出来的
- *       半径上再乘一次（1.0 = 不动，2.0 = 一倍大）；</li>
- *   <li>{@code forward}：直接替换 {@code forward_offset}（格，沿锥尖方向，正数向前）；</li>
+ *   <li>{@code size}：在 {@code radius_scale / min_radius / max_radius} 算出来的
+ *       半径上再乘一次（1.0 = 原版大小，2.0 = 一倍大）；</li>
+ *   <li>{@code forward}：沿锥尖方向前移多少格（出厂 {@link #FORWARD_DEFAULT} = 0.0，正数向前）；</li>
+ *   <li>{@code height}（0.18.0）：**音爆云高度**，世界 Y 偏移（格，正数向上）。只在选锚点那一步加，
+ *       锥体几何与物理体位姿都不动；</li>
  *   <li>{@code taper}：**锥度** 0..1。0 = 锥长归零、锥面塌成一张垂直于朝向的圆面；1 = 细长到像一根针；
  *       0.5 = 全局 {@code length_scale}（默认外形的那个锥）。实际锥长 = 半径 × length_scale × 32 × taper⁵；</li>
  *   <li>{@code density}（0.10.0）：**浓度倍率**，乘在全局 {@code alpha} 上（1.0 = 不动）；</li>
@@ -47,6 +54,24 @@ final class SonicProfiles {
    static final double SIZE_MAX = 4.0;
    static final double FORWARD_MIN = -32.0;
    static final double FORWARD_MAX = 32.0;
+   /**
+    * 出厂前移：**0.0 格**（云就在位姿位置那一个点上，不前不后）。
+    *
+    * <p>0.8.2 在全局配置里加过 {@code forward_offset = 4.0}（「往前移 4 格」），0.12.0 把它归零、
+    * 0.19.0 把键一起删了。原因：它是调整器出现**之前**的临时补丁，和调整器里的前移滑块是「二选一」
+    * 的关系（簇里没记录时用全局值），于是「滑块 0」到底是不是原位永远说不清。现在前移只由调整器给，
+    * 没调过的簇一律 0，预览 / 客户端兜底 / 服务端三条路读的是同一个 {@link #forwardFor(UUID)}。
+    */
+   static final double FORWARD_DEFAULT = 0.0;
+   /**
+    * 0.18.0：音爆云**高度**（世界 Y 偏移，格，正数向上）。
+    *
+    * <p>和 {@code forward} 一样是「锚点补偿」：前移沿锥尖方向推，高度沿世界 Y 抬。加在**选锚点**的那一步
+    * （服务端 fire / 客户端 fire / 调整器预览），所以锥体几何、物理体位姿一个字节都不用动。
+    */
+   static final double HEIGHT_MIN = -32.0;
+   static final double HEIGHT_MAX = 32.0;
+   static final double HEIGHT_STEP = 0.5;
    /** 锥度：0 = 圆面（没有锥长），1 = 针（极细长），0.5 = 全局默认外形。步长 0.05。 */
    static final double TAPER_MIN = 0.0;
    static final double TAPER_MAX = 1.0;
@@ -69,11 +94,28 @@ final class SonicProfiles {
    static final String[] APEX_NAMES = {"东", "西", "南", "北"};
    static final double[][] APEX_VECTORS = {{1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}};
    static final int APEX_DEFAULT = 0;
-   /** 浓度倍率（0.10.0）：乘在全局 {@code alpha} 上。0.25 = 四分之一浓，1.0 = 全局值，3.0 = 三倍浓。 */
+   /** 浓度倍率（0.10.0）：乘在全局 {@code alpha} 上。0.25 = 四分之一浓，2.0 = 出厂值（0.18.0 起翻倍），6.0 = 六倍浓。 */
    static final double DENSITY_MIN = 0.25;
-   static final double DENSITY_MAX = 3.0;
+   static final double DENSITY_MAX = 6.0;
    static final double DENSITY_STEP = 0.05;
-   static final double DENSITY_DEFAULT = 1.0;
+   /**
+    * 出厂浓度倍率：<b>0.18.0 起是 2.0</b>（0.10.0 起是 1.0）。
+    *
+    * <p>用户要求「音爆云默认浓度提高到原来的 2 倍」：全局 {@code sonic_boom.alpha}（236）不变，默认倍率翻倍，
+    * 于是没有任何簇参数的机体也直接吃到 2 倍浓度；滑条上限同步从 3.0 提到 6.0，保持「出厂值的 3 倍」余量。
+    */
+   static final double DENSITY_DEFAULT = 2.0;
+   /**
+    * 0.10.0…0.17.x 的出厂浓度（1.0）。
+    *
+    * <p>0.18.0 把出厂值翻倍之后，旧存档里「当年就是出厂值」的那些 {@code density: 1.0} 必须跟着抬到 2.0，
+    * 否则玩家调过的簇会一直停在旧浓度、看起来像「翻倍没生效」。判据是**文件版本**：{@code version < 6}
+    * 的存档里，恰好等于 1.0 的浓度按「没改过」处理；写成别的值（例如 1.5、2.5）说明是故意调的，原样保留。
+    * 新的写盘版本是 6，所以这条迁移只会跑一次。
+    */
+   static final double LEGACY_DENSITY_DEFAULT = 1.0;
+   /** 当前存档版本（0.18.0：加了 height + 浓度迁移）。 */
+   static final int FILE_VERSION = 6;
 
    /** 按 UUID（簇里最小的那个）记的表。 */
    private static final Map<String, Profile> PROFILES = new LinkedHashMap<>();
@@ -92,21 +134,24 @@ final class SonicProfiles {
    /** 一个簇的音爆云参数。 */
    static final class Profile {
       double size = 1.0;
-      /** 前移格数；新建时取全局 {@code forward_offset}。 */
+      /** 前移格数（出厂 {@link #FORWARD_DEFAULT} = 0.0，云就在位姿位置上）。 */
       double forward;
+      /** 0.18.0：高度（世界 Y 偏移，格）；新建时取全局 {@code height_offset}。 */
+      double height;
       /** 锥度 0..1（0 = 圆面，1 = 针，0.5 = 出厂外形）。 */
       double taper = TAPER_DEFAULT;
       /** 预览锥尖朝向（{@link #APEX_KEYS} 的下标）。只影响预览，真实音爆永远朝速度方向。 */
       int apex = APEX_DEFAULT;
-      /** 浓度倍率（乘在全局 alpha 上，1.0 = 不动）。 */
+      /** 浓度倍率（乘在全局 alpha 上，{@link #DENSITY_DEFAULT} = 出厂）。 */
       double density = DENSITY_DEFAULT;
 
-      Profile(double forward) {
+      Profile(double forward, double height) {
          this.forward = forward;
+         this.height = height;
       }
 
       Profile copy() {
-         Profile copy = new Profile(this.forward);
+         Profile copy = new Profile(this.forward, this.height);
          copy.size = this.size;
          copy.taper = this.taper;
          copy.apex = this.apex;
@@ -114,9 +159,10 @@ final class SonicProfiles {
          return copy;
       }
 
-      boolean isDefault(double globalForward) {
+      boolean isDefault(double globalHeight) {
          return Math.abs(this.size - 1.0) < 1.0E-6
-            && Math.abs(this.forward - globalForward) < 1.0E-6
+            && Math.abs(this.forward - FORWARD_DEFAULT) < 1.0E-6
+            && Math.abs(this.height - globalHeight) < 1.0E-6
             && Math.abs(this.taper - TAPER_DEFAULT) < 1.0E-6
             && this.apex == APEX_DEFAULT
             && Math.abs(this.density - DENSITY_DEFAULT) < 1.0E-6;
@@ -125,9 +171,10 @@ final class SonicProfiles {
       String describe() {
          return String.format(
             Locale.ROOT,
-            "x%.2f / %+.1fm / taper %.2f / density x%.2f / %s",
+            "x%.2f / %+.1fm / %+.1fh / taper %.2f / density x%.2f / %s",
             this.size,
             this.forward,
+            this.height,
             this.taper,
             this.density,
             apexName(this.apex)
@@ -305,10 +352,16 @@ final class SonicProfiles {
       return profile == null ? 1.0 : clamp(profile.size, SIZE_MIN, SIZE_MAX);
    }
 
-   /** 音爆锥前移格数（没有记录就用调用方给的全值）。 */
-   static double forwardFor(UUID body, double fallback) {
+   /** 音爆锥前移格数（没有记录就是出厂 {@link #FORWARD_DEFAULT} = 0.0，全局配置里已经没有这个值了）。 */
+   static double forwardFor(UUID body) {
       Profile profile = effectiveFor(body);
-      return profile == null ? fallback : clamp(profile.forward, FORWARD_MIN, FORWARD_MAX);
+      return profile == null ? FORWARD_DEFAULT : clamp(profile.forward, FORWARD_MIN, FORWARD_MAX);
+   }
+
+   /** 0.18.0：音爆云高度（世界 Y 偏移，格；没有记录就用调用方给的全值）。 */
+   static double heightFor(UUID body, double fallback) {
+      Profile profile = effectiveFor(body);
+      return profile == null ? fallback : clamp(profile.height, HEIGHT_MIN, HEIGHT_MAX);
    }
 
    /** 锥度 0..1（没有记录就是出厂 0.5）。 */
@@ -339,8 +392,8 @@ final class SonicProfiles {
    // ------------------------------------------------------------------------------------------
 
    /** 只按 UUID 记（不带结构指纹）。 */
-   static boolean put(String key, double size, double forward, double taper, int apex, double density) {
-      return put(key, null, size, forward, taper, apex, density);
+   static boolean put(String key, double size, double forward, double height, double taper, int apex, double density) {
+      return put(key, null, size, forward, height, taper, apex, density);
    }
 
    /**
@@ -352,13 +405,13 @@ final class SonicProfiles {
     * @param design 结构指纹，{@code null} / {@code "none"} = 不记指纹
     * @return 记完之后这条是否还独立存在
     */
-   static boolean put(String key, String design, double size, double forward, double taper, int apex, double density) {
+   static boolean put(String key, String design, double size, double forward, double height, double taper, int apex, double density) {
       if (key == null) {
          return false;
       }
 
-      Profile profile = build(size, forward, taper, apex, density);
-      boolean defaults = profile.isDefault(globalForward());
+      Profile profile = build(size, forward, height, taper, apex, density);
+      boolean defaults = profile.isDefault(globalHeight());
       if (defaults) {
          PROFILES.remove(key);
       } else {
@@ -379,13 +432,13 @@ final class SonicProfiles {
    }
 
    /** 直接按结构指纹写一条（蓝图放出来时用，可能还没有 UUID 可写）。 */
-   static void putDesign(String design, double size, double forward, double taper, int apex, double density) {
+   static void putDesign(String design, double size, double forward, double height, double taper, int apex, double density) {
       if (!isDesign(design)) {
          return;
       }
 
-      Profile profile = build(size, forward, taper, apex, density);
-      if (profile.isDefault(globalForward())) {
+      Profile profile = build(size, forward, height, taper, apex, density);
+      if (profile.isDefault(globalHeight())) {
          BY_DESIGN.remove(design);
       } else {
          BY_DESIGN.put(design, profile);
@@ -401,8 +454,10 @@ final class SonicProfiles {
    }
 
    /** 把一堆回调参数夹到合法范围，做成一个 Profile。 */
-   private static Profile build(double size, double forward, double taper, int apex, double density) {
-      Profile profile = new Profile(clamp(forward, FORWARD_MIN, FORWARD_MAX));
+   private static Profile build(double size, double forward, double height, double taper, int apex, double density) {
+      Profile profile = new Profile(
+         clamp(forward, FORWARD_MIN, FORWARD_MAX), clamp(height, HEIGHT_MIN, HEIGHT_MAX)
+      );
       profile.size = clamp(size, SIZE_MIN, SIZE_MAX);
       profile.taper = clamp(taper, TAPER_MIN, TAPER_MAX);
       profile.apex = clampApex(apex);
@@ -416,9 +471,10 @@ final class SonicProfiles {
       }
    }
 
-   private static double globalForward() {
+   /** 出厂高度（世界 Y 偏移），0 = 就用位姿位置本身。 */
+   private static double globalHeight() {
       TrailConfig.SonicBoomSettings settings = TrailConfig.sonicBoom();
-      return settings == null ? 4.0 : settings.forwardOffset;
+      return settings == null ? 0.0 : settings.heightOffset;
    }
 
    /** 每 tick 调一次：有改动就落盘，但最多 1 秒写一次（拖滑块时不用每帧写文件）。 */
@@ -444,7 +500,7 @@ final class SonicProfiles {
    /** {@code /trailrework status} 用的一行摘要。 */
    static String status() {
       if (PROFILES.isEmpty() && BY_DESIGN.isEmpty()) {
-         return "sonic profiles=0  (all clusters use the global size / forward / taper / density)";
+         return "sonic profiles=0  (all clusters use the global size / forward / height / taper / density)";
       }
 
       StringBuilder builder = new StringBuilder("sonic profiles=")
@@ -505,7 +561,15 @@ final class SonicProfiles {
             return;
          }
 
-         double global = globalForward();
+         double globalHeight = globalHeight();
+         // 0.18.0：旧存档（version < 6）里恰好等于 1.0 的浓度是「旧出厂值」，跟着新出厂值一起翻倍；
+         // 其余值（1.5 / 2.5 / …）是玩家故意调的，原样保留。
+         boolean legacyDensity = true;
+         JsonElement version = root.getAsJsonObject().get("version");
+         if (version != null && version.isJsonPrimitive() && version.getAsInt() >= FILE_VERSION) {
+            legacyDensity = false;
+         }
+
          JsonElement profiles = root.getAsJsonObject().get("profiles");
          if (profiles != null && profiles.isJsonObject()) {
             for (Map.Entry<String, JsonElement> entry : profiles.getAsJsonObject().entrySet()) {
@@ -513,7 +577,9 @@ final class SonicProfiles {
                   continue;
                }
 
-               PROFILES.put(entry.getKey(), readProfile(entry.getValue().getAsJsonObject(), global));
+               PROFILES.put(
+                  entry.getKey(), readProfile(entry.getValue().getAsJsonObject(), globalHeight, legacyDensity)
+               );
             }
          }
 
@@ -525,7 +591,9 @@ final class SonicProfiles {
                   continue;
                }
 
-               BY_DESIGN.put(entry.getKey(), readProfile(entry.getValue().getAsJsonObject(), global));
+               BY_DESIGN.put(
+                  entry.getKey(), readProfile(entry.getValue().getAsJsonObject(), globalHeight, legacyDensity)
+               );
             }
          }
 
@@ -541,9 +609,13 @@ final class SonicProfiles {
    }
 
    /** 一条记录的读法（profiles / designs 共用）。 */
-   private static Profile readProfile(JsonObject json, double global) {
-      double forward = json.has("forward") ? json.get("forward").getAsDouble() : global;
-      Profile profile = new Profile(clamp(forward, FORWARD_MIN, FORWARD_MAX));
+   private static Profile readProfile(JsonObject json, double globalHeight, boolean legacyDensity) {
+      // 0.19.0：没有 forward 这一项 = 出厂 0.0（全局 forward_offset 已经删掉了）
+      double forward = json.has("forward") ? json.get("forward").getAsDouble() : FORWARD_DEFAULT;
+      double height = json.has("height") ? json.get("height").getAsDouble() : globalHeight;
+      Profile profile = new Profile(
+         clamp(forward, FORWARD_MIN, FORWARD_MAX), clamp(height, HEIGHT_MIN, HEIGHT_MAX)
+      );
       profile.size = clamp(json.has("size") ? json.get("size").getAsDouble() : 1.0, SIZE_MIN, SIZE_MAX);
       if (json.has("taper")) {
          profile.taper = clamp(json.get("taper").getAsDouble(), TAPER_MIN, TAPER_MAX);
@@ -553,9 +625,13 @@ final class SonicProfiles {
       }
 
       profile.apex = json.has("apex") ? apexIndex(json.get("apex").getAsString()) : APEX_DEFAULT;
-      profile.density = clamp(
-         json.has("density") ? json.get("density").getAsDouble() : DENSITY_DEFAULT, DENSITY_MIN, DENSITY_MAX
-      );
+      double density = json.has("density") ? json.get("density").getAsDouble() : DENSITY_DEFAULT;
+      if (legacyDensity && Math.abs(density - LEGACY_DENSITY_DEFAULT) < 1.0E-6) {
+         // 旧存档里「还是出厂值」的浓度跟着新出厂值翻倍（见 LEGACY_DENSITY_DEFAULT）
+         density = DENSITY_DEFAULT;
+      }
+
+      profile.density = clamp(density, DENSITY_MIN, DENSITY_MAX);
       return profile;
    }
 
@@ -567,9 +643,9 @@ final class SonicProfiles {
 
       StringBuilder builder = new StringBuilder();
       builder.append("{\n");
-      builder.append("  \"version\": 5,\n");
+      builder.append("  \"version\": ").append(FILE_VERSION).append(",\n");
       builder.append(
-         "  \"_comment\": \"per-cluster sonic boom cloud: size = multiplier on the config radius, forward = blocks along the cone axis, taper = 0..1 (0 = flat disc, 1 = needle, 0.5 = the default cone), apex = preview direction only (east/south/west/north), density = multiplier on the config alpha. designs = the same records keyed by a geometry fingerprint, so sable blueprints and copy-paste keep their look\",\n"
+         "  \"_comment\": \"per-cluster sonic boom cloud: size = multiplier on the config radius, forward = blocks along the cone axis, height = blocks along world +Y (0.18.0), taper = 0..1 (0 = flat disc, 1 = needle, 0.5 = the default cone), apex = preview direction only (east/south/west/north), density = multiplier on the config alpha (0.18.0 default 2.0). designs = the same records keyed by a geometry fingerprint, so sable blueprints and copy-paste keep their look\",\n"
       );
       builder.append("  \"profiles\": {");
       boolean first = true;
@@ -615,6 +691,8 @@ final class SonicProfiles {
          + fixed(profile.size)
          + ", \"forward\": "
          + fixed(profile.forward)
+         + ", \"height\": "
+         + fixed(profile.height)
          + ", \"taper\": "
          + fixed(profile.taper)
          + ", \"apex\": \""
@@ -667,18 +745,18 @@ final class SonicProfiles {
 
       PROFILES.clear();
       BY_DESIGN.clear();
-      double global = globalForward();
+      double globalHeight = globalHeight();
       if (data.contains("profiles")) {
          CompoundTag profiles = data.getCompound("profiles");
          for (String key : profiles.getAllKeys()) {
-            PROFILES.put(key, profileFromTag(profiles.getCompound(key), global));
+            PROFILES.put(key, profileFromTag(profiles.getCompound(key), globalHeight));
          }
       }
 
       if (data.contains("designs")) {
          CompoundTag designs = data.getCompound("designs");
          for (String key : designs.getAllKeys()) {
-            BY_DESIGN.put(key, profileFromTag(designs.getCompound(key), global));
+            BY_DESIGN.put(key, profileFromTag(designs.getCompound(key), globalHeight));
          }
       }
 
@@ -704,14 +782,19 @@ final class SonicProfiles {
       CompoundTag tag = new CompoundTag();
       tag.putDouble("size", profile.size);
       tag.putDouble("forward", profile.forward);
+      tag.putDouble("height", profile.height);
       tag.putDouble("taper", profile.taper);
       tag.putString("apex", APEX_KEYS[clampApex(profile.apex)]);
       tag.putDouble("density", profile.density);
       return tag;
    }
 
-   private static Profile profileFromTag(CompoundTag tag, double global) {
-      Profile profile = new Profile(clamp(readDouble(tag, "forward", global), FORWARD_MIN, FORWARD_MAX));
+   private static Profile profileFromTag(CompoundTag tag, double globalHeight) {
+      Profile profile = new Profile(
+         // 0.19.0：老服务端发来的 NBT 里没有 forward = 出厂 0.0（全局 forward_offset 已删除）
+         clamp(readDouble(tag, "forward", FORWARD_DEFAULT), FORWARD_MIN, FORWARD_MAX),
+         clamp(readDouble(tag, "height", globalHeight), HEIGHT_MIN, HEIGHT_MAX)
+      );
       profile.size = clamp(readDouble(tag, "size", 1.0), SIZE_MIN, SIZE_MAX);
       profile.taper = clamp(readDouble(tag, "taper", TAPER_DEFAULT), TAPER_MIN, TAPER_MAX);
       profile.apex = tag.contains("apex") ? apexIndex(tag.getString("apex")) : APEX_DEFAULT;

@@ -135,6 +135,11 @@ public final class TrailCommand {
             )
             .then(Commands.literal("sonic").executes(context -> sonic(context.getSource())))
             .then(Commands.literal("adjuster").executes(context -> adjuster(context.getSource())))
+            .then(
+               Commands.literal("smoker")
+                  .executes(context -> smoker(context.getSource(), false))
+                  .then(Commands.literal("toggle").executes(context -> smoker(context.getSource(), true)))
+            )
       );
    }
 
@@ -176,9 +181,58 @@ public final class TrailCommand {
       return 0;
    }
 
-   /** Spawns the replacement explosion straight ahead so its size can be judged by eye. */
-   private static int blast(CommandSourceStack source, double power) {
+   /**
+    * 0.20.2 {@code /trailrework smoker [toggle]}：拉烟器的状态 / 切换。
+    *
+    * <p>选的是「你正对着的那台发生器」，和 GUI 里那个按钮用同一套判定（{@link AeroSmoker}），所以两条路
+    * 一定能落到同一台发生器上。这里只报数，不改 config 文件。
+    */
+   private static int smoker(CommandSourceStack source, boolean toggle) {
       Minecraft minecraft = Minecraft.getInstance();
+      long key = AeroSmoker.nearestKey(minecraft.player);
+      if (toggle) {
+         key = AeroSmoker.toggleNearest(minecraft.player);
+         if (key == 0L) {
+            say(source, "smoker: no aerodynamic trail creator in reach (stand next to one and look at it)");
+            return 0;
+         }
+      }
+
+      TrailSettings profile = TrailConfig.aeroSmokerProfile();
+      say(
+         source,
+         "smoker feature=" + (TrailConfig.aeroSmokerFeature() ? "on" : "off")
+            + "  profile=" + (profile == null ? "-" : profile.name)
+            + "  emitters_on=" + TrailConfig.aeroSmokerCount()
+      );
+      if (key == 0L) {
+         say(source, "smoker nearest emitter: none (aim at a trail creator block of a physics body)");
+      } else {
+         say(
+            source,
+            "smoker nearest emitter=" + Long.toHexString(key) + "  state=" + (TrailConfig.aeroSmoker(key) ? "on" : "off")
+         );
+      }
+
+      if (profile != null) {
+         say(
+            source,
+            "smoker look  wobble="
+               + String.format("%.2f", profile.ribbonWobble)
+               + "  puffs="
+               + String.format("%.1f", profile.puffDensity)
+               + "  dissolve_spread="
+               + String.format("%.1f", profile.dissolveSpread)
+               + "  puff_grow="
+               + String.format("%.1f", profile.puffDissolveGrowth)
+         );
+      }
+
+      return 1;
+   }
+
+   /** Spawns the replacement explosion straight ahead so its size can be judged by eye. */
+   private static int blast(CommandSourceStack source, double power) {      Minecraft minecraft = Minecraft.getInstance();
       if (minecraft.player == null) {
          return 0;
       }
@@ -198,10 +252,26 @@ public final class TrailCommand {
       Vec3 origin = level != null && Minecraft.getInstance().player != null ? Minecraft.getInstance().player.position() : null;
       TrailStore.Statistics stats = TrailStore.statistics(origin);
 
-      say(source, "profiles=" + TrailConfig.profiles().size() + "  rules=" + TrailConfig.ruleCount() + "  boundTypes=" + TrailConfig.boundTypeCount());
+      // 0.20.6: print the running jar version, so "did the new build actually load?" is one command away
+      String version = "?";
+      try {
+         version = net.neoforged.fml.ModList.get().getModContainerById("trail_rework")
+            .map(container -> container.getModInfo().getVersion().toString())
+            .orElse("?");
+      } catch (Throwable ignored) {
+      }
+
+      say(source, "trail_rework " + version + "   profiles=" + TrailConfig.profiles().size() + "  rules=" + TrailConfig.ruleCount() + "  boundTypes=" + TrailConfig.boundTypeCount());
       say(
          source,
          "takeover  taov=" + TrailConfig.taov().enabled + "  aero=" + TrailConfig.aero().enabled + "  explosion=" + TrailConfig.explosion().enabled
+      );
+      say(
+         source,
+         "smoker  " + (TrailConfig.aeroSmokerFeature() ? TrailConfig.aeroSmokerProfile().name : "off")
+            + "  emitters_on="
+            + TrailConfig.aeroSmokerCount()
+            + "   (/trailrework smoker toggle aims at the generator you look at)"
       );
       say(
          source,
@@ -222,6 +292,15 @@ public final class TrailCommand {
             + stats.trails()
             + "  samples="
             + stats.samples()
+            + "  glued="
+            + TrailStore.gluedTrails()
+            + " (tip from renderPose(partial) every frame; 0 = the fallback runs)"
+            + "  lag="
+            + TrailStore.laggedTrails()
+            + " (history one tick behind the tip; should match glued while a generator smokes)"
+            + "  alpha="
+            + (TrailStore.gluedAlphaScale() < 0.0 ? "none" : String.format("%.2f", TrailStore.gluedAlphaScale()))
+            + " (block GUI alpha / 255; the slider must move this)"
             + "  nearestTrail="
             + (stats.nearest() < 0.0 ? "none" : String.format("%.1f", stats.nearest()) + "m")
       );
@@ -252,8 +331,10 @@ public final class TrailCommand {
             + (TrailConfig.virtualTrail().blockParticles ? "" : " (off)")
             + "  dropped="
             + MissileTrailLink.droppedSamples()
-            + "  flareChains="
-            + ParticleTrailFeed.activeChains()
+            + "  flare="
+            + CountermeasureFeed.status()
+            + "  flareShort="
+            + ParticleTrailFeed.fallbackRibbons()
             + (ParticleTrailFeed.rejected() == 0 ? "" : "  flareRejected=" + ParticleTrailFeed.rejected())
             + "  oneRibbonHidden="
             + TrailStore.shadowedTrails()

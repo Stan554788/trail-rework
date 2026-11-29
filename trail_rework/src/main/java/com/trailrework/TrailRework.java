@@ -72,6 +72,7 @@ public final class TrailRework {
       TrailStore.clear();
       MissileTrailLink.clear();
       ParticleTrailFeed.clear();
+      CountermeasureFeed.clear();
       EmitterTracker.clear();
       ExplosionFx.clear();
       SonicBoom.clear();

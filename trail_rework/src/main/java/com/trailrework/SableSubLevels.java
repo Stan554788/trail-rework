@@ -71,6 +71,10 @@ final class SableSubLevels {
    private static Method poseOrientation;
    private static Method poseRotationPoint;
    private static Method renderPoseMethod;
+   private static Class<?> renderPoseOwner;
+   /** 0.21.2：位姿对象的 {@code transformPosition(Vector3dc, Vector3d)}（按运行时类缓存）。 */
+   private static Method positionTransform;
+   private static Class<?> positionTransformOwner;
    private static Method getInterpolator;
    private static java.lang.reflect.Field bufferField;
    private static Method snapshotTick;
@@ -267,6 +271,30 @@ final class SableSubLevels {
       }
    }
 
+   /**
+    * 位姿**位置**的世界坐标（0.18.0）。
+    *
+    * <p>这个点就是 {@code rotationPoint} 在世界里的位置：{@code world = orientation * (local - rotationPoint) + position}
+    * 里把 {@code local} 取成 {@code rotationPoint} 就得到 {@code position}。真实音爆的锚点用的就是它
+    * （{@link SonicBoomServer} 的 {@code fire} → {@code toLocal(pose, body.x(), body.y(), body.z())}），
+    * 调整器的预览必须用同一个点，否则预览会比真实的云靠前「包围盒中心到重心」那几格。
+    */
+   static boolean poseOrigin(Object pose, double[] out) {
+      if (pose == null) {
+         return false;
+      }
+
+      try {
+         Vector3dc position = (Vector3dc) posePosition.invoke(pose);
+         out[0] = position.x();
+         out[1] = position.y();
+         out[2] = position.z();
+         return true;
+      } catch (Throwable error) {
+         return false;
+      }
+   }
+
    /** 体局部方向 → 世界方向（只转，不归一化；结果写进 {@code out[0..2]}）。 */
    static boolean directionToWorld(Object pose, double dx, double dy, double dz, double[] out) {
       if (pose == null) {
@@ -293,13 +321,56 @@ final class SableSubLevels {
       }
 
       try {
-         if (renderPoseMethod == null) {
-            renderPoseMethod = subLevel.getClass().getMethod("renderPose", float.class);
+         Class<?> type = subLevel.getClass();
+         Method method = renderPoseMethod;
+         if (method == null || renderPoseOwner != type) {
+            method = type.getMethod("renderPose", float.class);
+            renderPoseMethod = method;
+            renderPoseOwner = type;
          }
 
-         return renderPoseMethod.invoke(subLevel, partialTick);
+         return method.invoke(subLevel, partialTick);
       } catch (Throwable error) {
          return null;
+      }
+   }
+
+   /**
+    * 0.21.2：位姿对象的 {@code transformPosition(Vector3dc, Vector3d)} —— 体局部点 → 世界点（写进 {@code out[0..2]}）。
+    *
+    * <p>为什么不用 {@link #toWorld}：那个要先 resolve 到 Sable 的 {@code Pose3dc} 才算得出来，而
+    * {@code resolve()} 在 Sable 不在的环境（无头测试）里必然失败 —— 「尖端贴住发生器」这条就没法回归了。
+    * {@code transformPosition} 是位姿对象自己的公开方法（飞控的 {@code AerodynamicTrailMesh} 也是这么调的，
+    * 见反编译的 {@code Trail.body.renderPose(partial).transformPosition(localEmitter, head)}），
+    * 按**运行时类**查一次缓存即可，真正的 Sable 和测试桩走同一条路。
+    */
+   static boolean transformPoint(Object pose, double x, double y, double z, double[] out) {
+      if (pose == null || out == null || out.length < 3) {
+         return false;
+      }
+
+      try {
+         Class<?> type = pose.getClass();
+         Method method = positionTransform;
+         if (method == null || positionTransformOwner != type) {
+            method = type.getMethod("transformPosition", Vector3dc.class, Vector3d.class);
+            positionTransform = method;
+            positionTransformOwner = type;
+         }
+
+         Vector3d local = new Vector3d(x, y, z);
+         Vector3d world = new Vector3d();
+         method.invoke(pose, local, world);
+         if (!world.isFinite()) {
+            return false;
+         }
+
+         out[0] = world.x;
+         out[1] = world.y;
+         out[2] = world.z;
+         return true;
+      } catch (Throwable error) {
+         return false;
       }
    }
 

@@ -100,9 +100,7 @@ public abstract class AerodynamicTrailFxMixin {
          UUID id = (UUID)subLevelId.invoke(body);
 
          // the mod's own "trailKey(body, pos)" - same key space, so one creator block is one trail
-         long key = id.getMostSignificantBits()
-            ^ Long.rotateLeft(id.getLeastSignificantBits(), 21)
-            ^ Long.rotateLeft(pos.asLong(), 7);
+         long key = TrailConfig.aeroKey(id, pos);   // 0.20.2: one formula shared with AeroSmoker (the GUI computes the same key)
 
          Vector3d local = new Vector3d(
             (double)pos.getX() + 0.5 - (double)facing.getStepX() * 0.46875,
@@ -128,41 +126,85 @@ public abstract class AerodynamicTrailFxMixin {
          }
 
          double widthScale = thickness / aero.referenceThickness;
-         double alphaScale = (double)alpha / aero.referenceAlpha;
+         // 0.20.1：方块 GUI 的 alpha 默认是 255，而 reference_alpha 是 118 —— 原样相除会得到 2.16 倍，
+         // 于是整条气动尾迹被顶到 alpha 255（纯白不透明，看着像一根发光的管子）。这里只允许它「变淡」，
+         // 不允许超过 profile 自己的 alpha_max；想更浓去调 profiles.aero.alpha_max。
+         double alphaScale = Math.min(1.0, (double)alpha / aero.referenceAlpha);
          int color = (red & 0xFF) << 16 | (green & 0xFF) << 8 | (blue & 0xFF);
          double lifetime = TrailConfig.aeroLifetimeFor(key, point);
 
          Vec3 heading = TrailConfig.aeroTravelDirection(key);
-         if (aero.trailOffset > 0.0) {
+         // 0.21.0: a smoker pushes its emission point further back, so its smoke starts behind the generator
+         double trailOffset = aero.trailOffset + TrailConfig.aeroSmokerOffset(key);
+         // 0.21.2: 尖端不再靠「最新采样 + 速度外推」。发射点按**体局部**坐标存下去，渲染时每帧用
+         // body.renderPose(partialTick) 现算 —— 和飞控自己那条尾迹一模一样（反编译的
+         // AerodynamicTrailMesh.build：trail.body.renderPose(partial).transformPosition(localEmitter, head)）。
+         // 高速（340 m/s = 17 格/tick）时这就是「尖端严丝合缝贴在发生器上」和「一跳一跳」的区别。
+         double[] dirLocal = new double[3];
+         boolean attached;
+         if (trailOffset != 0.0) {
             if (heading == null) {
                // 第一 tick 还没有航向：这一帧两边都不画，也别把它的采样吞掉（下一 tick 就有了）
                return;
             }
 
-            point = point.subtract(heading.scale(aero.trailOffset));
+            // trailOffset 为正 = 往后（烟从发生器后面几格起），为负 = 往前（0.21.10：拉烟器往前 1 格）
+            point = point.subtract(heading.scale(trailOffset));
+            // 后退/前移的那几格也要按同一个位姿算，否则它跟着机体转，尖端会绕着发生器画圈
+            attached = TrailApi.localDirection(pose, heading, dirLocal);
+         } else {
+            attached = true;
          }
 
+         // 0.20.2：这台发生器开了「拉烟器」就换成派生 profile（aero+smoke）。基础形状仍然由 profiles.aero
+         // 决定（尖头 / 到后方变粗），派生 profile 只加细节（烟团 / 凹凸 / 扩散消散）。
+         String profile = TrailConfig.aeroProfileName(key);
+
          // 先推我们的采样，成功了才取消它的：任何一环失败，它自己的尾迹照旧（宁可重复也不双双消失）
-         TrailApi.pushInIdentity(
-            minecraft.level,
-            key,
-            aero.profile,
-            point,
-            widthScale,
-            alphaScale,
-            -1.0,
-            aero.useBlockColor ? color : -1,
-            0.0,
-            lifetime,
-            phase
-         );
+         if (attached) {
+            TrailApi.pushAttached(
+               minecraft.level,
+               key,
+               profile,
+               point,
+               widthScale,
+               alphaScale,
+               -1.0,
+               aero.useBlockColor ? color : -1,
+               0.0,
+               lifetime,
+               phase,
+               body,
+               local.x,
+               local.y,
+               local.z,
+               dirLocal[0],
+               dirLocal[1],
+               dirLocal[2],
+               trailOffset
+            );
+         } else {
+            TrailApi.pushInIdentity(
+               minecraft.level,
+               key,
+               profile,
+               point,
+               widthScale,
+               alphaScale,
+               -1.0,
+               aero.useBlockColor ? color : -1,
+               0.0,
+               lifetime,
+               phase
+            );
+         }
          ci.cancel();
          takenOver++;
          if (takenOver == 1) {
             TrailRework.LOGGER.info(
                "[trail_rework] aero takeover active (create_flight_control 0.8.5 sampleCreator, key {}, profile {})",
                Long.toHexString(key),
-               aero.profile
+               profile
             );
          }
       } catch (Throwable error) {

@@ -63,11 +63,15 @@ final class SonicCone {
    /** 预览状态（调整器页面每帧写一次；null body = 没在预览）。 */
    private static final double[] PREVIEW_FORWARD = new double[3];
    private static final double[] PREVIEW_DIRECTION = {1.0, 0.0, 0.0};
+   /** 预览锚点用的临时数组（世界 → 局部，0.18.0 起锚点是位姿位置，不再是包围盒中心）。 */
+   private static final double[] PREVIEW_ANCHOR = new double[3];
    private static UUID previewBody;
    private static double previewRadius;
    private static double previewLength;
    private static double previewOffset;
-   private static double previewDensity = 1.0;
+   /** 0.18.0：预览的高度（世界 Y 偏移，格）。 */
+   private static double previewHeight;
+   private static double previewDensity = SonicProfiles.DENSITY_DEFAULT;
 
    private static final double TWO_PI = Math.PI * 2.0;
    /** 体积层最多 12 + 羽化层最多 6。 */
@@ -257,10 +261,9 @@ final class SonicCone {
       }
 
       // 锚点沿锥尖方向前移（体局部坐标里加，所以跟着机体一起转）
-      TrailConfig.SonicBoomSettings settings = TrailConfig.sonicBoom();
-      double globalOffset = settings == null ? 0.0 : settings.forwardOffset;
-      // 0.8.4：这个簇被「音爆效果调整器」改过的话，前移/大小/锥度都用簇自己的值（没有记录就是全局值）
-      double offset = SonicProfiles.forwardFor(body, globalOffset);
+      // 0.19.0：全局 forward_offset 已删除 —— 前移只来自调整器（这个簇的 Profile，没记录就是 0.0）
+      // 0.8.4：这个簇被「音爆效果调整器」改过的话，前移/大小/锥度都用簇自己的值（没有记录就是出厂值）
+      double offset = SonicProfiles.forwardFor(body);
       double scale = SonicProfiles.clamp(SonicProfiles.sizeFor(body), SonicProfiles.SIZE_MIN, SonicProfiles.SIZE_MAX);
       // 0.8.5：锥度只乘锥长（锥口半径不动）：0 = 锥长归零（圆面），0.5 = 出厂外形，1 = 32 倍的针
       double taper = SonicProfiles.shapeFor(body);
@@ -283,7 +286,7 @@ final class SonicCone {
          density
       );
       // 0.13.0：每团云一个形状种子 → 每次的出现/消失形状都不一样
-      cone.seed = effectiveSeed(0, settings);
+      cone.seed = effectiveSeed(0, TrailConfig.sonicBoom());
       CONES.add(cone);
       return true;
    }
@@ -401,13 +404,19 @@ final class SonicCone {
     *
     * <p>0.8.5 起朝向由调整器页面直接给（东/南/西/北的单位向量），不再看速度——这样停着的机体也能
     * 按你选的方向看形状；真实音爆永远朝速度方向，两者互不影响。
+    *
+    * <p>0.18.0 起多一个 {@code height}：音爆云的**高度**（世界 Y 偏移，格）。它和 {@code offset} 一样只在
+    * 「选锚点」这一步加，锥体几何不变。
     */
-   static void preview(UUID body, double radius, double length, double offset, double dx, double dy, double dz, double density) {
+   static void preview(
+      UUID body, double radius, double length, double offset, double height, double dx, double dy, double dz, double density
+   ) {
       previewBody = body;
       previewDensity = Math.max(0.05, density);
       previewRadius = radius;
       previewLength = length;
       previewOffset = offset;
+      previewHeight = height;
       PREVIEW_DIRECTION[0] = dx;
       PREVIEW_DIRECTION[1] = dy;
       PREVIEW_DIRECTION[2] = dz;
@@ -426,6 +435,25 @@ final class SonicCone {
       out[0] = localAnchor[0] + localForward[0] * offset;
       out[1] = localAnchor[1] + localForward[1] * offset;
       out[2] = localAnchor[2] + localForward[2] * offset;
+   }
+
+   /**
+    * 预览的前移补偿量（格，沿锥尖方向）：**只影响预览**。
+    *
+    * <p>0.19.1：用户实测「预览还是在实际效果后面两格」。真实那团云在成型的那一秒里是一块一块
+    * **从锥尖往外**长出来的（{@code tipFirst}），可见重心比锚点靠前；预览永远整团摆在锚点上，
+    * 于是差出这两格。这里的值只加在 {@code renderPreview} 里，{@link #spawn} / 服务端 / 蓝图都不读它，
+    * 所以它不会移动任何一团真实的云，也不会写进存档。
+    *
+    * @return {@code settings.previewForwardBias}（出厂 2.0）；没有配置就是 0（= 0.18.0 的行为）
+    */
+   static double previewForwardBias(TrailConfig.SonicBoomSettings settings) {
+      return settings == null ? 0.0 : settings.previewForwardBias;
+   }
+
+   /** 预览最终沿锥尖方向平移多少格 = 调整器的前移滑块 + 预览补偿量（{@link #previewForwardBias}）。 */
+   static double previewShift(double sliderForward, TrailConfig.SonicBoomSettings settings) {
+      return sliderForward + previewForwardBias(settings);
    }
 
    /** 诊断/测试用：第 {@code index} 个锥的实际锚点（体局部坐标），越界返回 null。 */
@@ -454,21 +482,23 @@ final class SonicCone {
    }
 
    /**
-    * {@code /trailrework status} 的诊断行：当前生效的前移量 + 最年轻那个锥的锚点/朝向/尺寸。
+    * {@code /trailrework status} 的诊断行：最年轻那个锥的锚点/朝向/尺寸，外加流量、寿命、闪烁、预览状态。
     *
-    * <p>专门用来回答「前移到底有没有生效」：这里的 `fwd` 就是这一次 spawn 读到的配置值，
-    * 锚点是**已经加上前移之后**的体局部坐标。0.8.9 起再带上体积填充与噪声的参数。
+    * <p>0.19.0：全局前移（{@code fwd=}）已经不存在了，这里固定报 0.0 —— 真正的前移来自调整器里那一簇的
+    * {@code Profile.forward}，它**已经**加在下面的 {@code anchor=} 里，所以看锚点就是最终结果。
+    * 0.8.9 起再带上体积填充与噪声的参数。
     */
    static String describe() {
       TrailConfig.SonicBoomSettings settings = TrailConfig.sonicBoom();
-      String offset = settings == null ? "?" : String.format("%.1f", settings.forwardOffset);
+      String offset = "0.0";
       String preview = previewBody == null
          ? "off"
          : String.format(
-            "on r=%.2f l=%.2f fwd=%+.1f dir=(%.0f, %.0f, %.0f)",
+            "on r=%.2f l=%.2f fwd=%+.1f h=%+.1f dir=(%.0f, %.0f, %.0f)",
             previewRadius,
             previewLength,
             previewOffset,
+            previewHeight,
             PREVIEW_DIRECTION[0],
             PREVIEW_DIRECTION[1],
             PREVIEW_DIRECTION[2]
@@ -804,7 +834,17 @@ final class SonicCone {
          pose = body.pose();
       }
 
-      if (!SableSubLevels.toLocal(pose, body.cx(), body.cy(), body.cz(), ANCHOR)) {
+      // 0.18.0：锚点和真实音爆完全一致 —— 用**位姿位置**（rotationPoint 的世界位置），不用包围盒中心。
+      // 0.17.x 及更早预览取的是包围盒中心，于是预览比真实的云靠前「中心到重心」那几格
+      // （用户量到约 5 格：预览在机体中心、真实的云在机尾）。这里改预览，不动真实路径。
+      if (!SableSubLevels.poseOrigin(pose, PREVIEW_ANCHOR)) {
+         return;
+      }
+
+      // 0.18.0：高度（世界 Y 偏移）也在选锚点这一步加
+      PREVIEW_ANCHOR[1] += previewHeight;
+
+      if (!SableSubLevels.toLocal(pose, PREVIEW_ANCHOR[0], PREVIEW_ANCHOR[1], PREVIEW_ANCHOR[2], ANCHOR)) {
          return;
       }
 
@@ -818,7 +858,11 @@ final class SonicCone {
 
       normalize(FORWARD);
 
-      anchorWithOffset(ANCHOR, FORWARD, previewOffset, OFFSET_ANCHOR);
+      // 0.19.1：预览沿锥尖方向再补 {@code preview_forward_bias} 格（出厂 2.0）。
+      // 为什么：真实那团云在成型的那一秒里，可见的团块是**从锥尖往外**长出来的，视觉重心比锚点靠前
+      // 约两格；预览是一上来就整团摆好、永远停在锚点上，于是「预览在实际效果后面两格」。
+      // 这个补偿只加在预览这条路上（spawn / 服务端包 / 蓝图 / 簇参数都不读它）。
+      anchorWithOffset(ANCHOR, FORWARD, previewShift(previewOffset, settings), OFFSET_ANCHOR);
       if (!SableSubLevels.toWorld(pose, OFFSET_ANCHOR[0], OFFSET_ANCHOR[1], OFFSET_ANCHOR[2], ANCHOR)) {
          return;
       }

@@ -7,7 +7,7 @@
 missiles, rockets, flares, aerodynamic control surfaces and sonic booms with alpha-graded ribbons and a
 volumetric cone. Mixin only — no third-party mod jar is modified or bundled. MIT licensed.*
 
-当前版本 **0.16.2**（`dist/trail_rework-0.16.2.jar`）。
+当前版本 **0.21.12**（`dist/trail_rework-0.21.12.jar`）。0.17 ~ 0.21 的每一处改动都记在 [docs/README-trail-rework.md 的 §48–§75](docs/README-trail-rework.md)：气动尾迹「拉烟器」、尖端贴附与连续绘制、刚性圆锥、发生器透明度接管、小型团状烟、旧配置兼容等。
 
 > ⚠️ **已知问题（未解决）**：导弹 / 热诱弹尾迹会出现一节一节的虚线、同型弹之间还会互相接线成网状；
 > 联机时别人的音爆云不能稳定超视距看到，而且远近缩放不对（远了看还是一样大）。
@@ -114,7 +114,7 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 
 ## 3. 安装
 
-1. 下载 `dist/trail_rework-0.16.2.jar`（或自己构建，见下一节）；
+1. 下载 `dist/trail_rework-0.21.12.jar`（或自己构建，见下一节）；
 2. 丢进 `mods/`；
 3. **服务端也要装同一个 jar**（音爆云是服务端判定 + 下发，客户端单装只能看到自己的）。
 
@@ -125,8 +125,8 @@ volumetric cone. Mixin only — no third-party mod jar is modified or bundled. M
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-trail.ps1 `
   -Jdk  "$env:JAVA_HOME" `
   -Libs "C:\Users\<you>\AppData\Roaming\.minecraft\libraries" `
-  -Version 0.16.2
-# -> dist\trail_rework-0.16.2.jar
+  -Version 0.21.12
+# -> dist\trail_rework-0.21.12.jar
 ```
 
 也可以先设环境变量 `MC_LIBS`，然后 `.\build-trail.ps1` 即可。脚本做三件事：`javac` 编译 42 个源文件 →

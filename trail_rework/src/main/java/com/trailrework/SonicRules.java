@@ -39,13 +39,21 @@ final class SonicRules {
       return speed < Math.max(0.0, threshold - RELEASE_BAND);
    }
 
-   /** 锥口半径：最大边长 × 比例，夹在 [min, max]，再乘全局倍率。 */
+   /**
+    * 锥口半径：最大边长 × {@code radius_scale}，夹在 [min_radius, max_radius]。
+    *
+    * <p><b>0.19.0：这里不再乘任何全局倍率。</b>0.8.2（调整器出现**之前**）加过一个
+    * {@code size_multiplier = 0.75}（当时的需求是「形状太大，缩到 0.75 倍」）。它和调整器的大小滑块是
+    * 乘在一起的，于是「滑块 1.00」并不等于原版大小，调参时永远要心算那 0.75。
+    * 现在这个公式就是原版粒子云本来那一条：出厂云 = 初版云，想要更大更小全部交给调整器
+    * （每簇 {@code SonicProfiles.Profile.size}，0.25…4.00）。
+    */
    static double radiusFor(double largest, TrailConfig.SonicBoomSettings settings) {
       if (settings == null) {
          return 0.0;
       }
 
-      return clamp(largest * settings.radiusScale, settings.minRadius, settings.maxRadius) * settings.sizeMultiplier;
+      return clamp(largest * settings.radiusScale, settings.minRadius, settings.maxRadius);
    }
 
    /** 锥长 = 锥口半径 × 长径比（锥度在调用方另乘，服务端和客户端都是「半径算完再乘」）。 */

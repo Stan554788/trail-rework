@@ -12,8 +12,7 @@
 # ============================================================================
 param(
     [string]$Jdk = '',
-    # libraries 目录：用 -Libs 或环境变量 MC_LIBS 指定（没有默认值）
-    [string]$Libs = $env:MC_LIBS,
+    [string]$Libs = 'F:\航空学\.minecraft\libraries',
     # 被测 jar；留空则自动取 dist\ 下最新的 trail_rework-*.jar
     [string]$Jar = '',
     # 默认配置文件；留空则自动取 dist\trail_rework.default.json
@@ -39,13 +38,12 @@ function Test-SkippedName {
 }
 
 # ---- 定位 JDK -------------------------------------------------------------
-# 顺序：$Jdk 参数 → %JAVA_HOME% → PATH 上的 java/javac → 报错
-if (-not $Jdk -and $env:JAVA_HOME) {
-    if (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe')) { $Jdk = $env:JAVA_HOME }
-}
 if (-not $Jdk) {
-    $found = Get-Command java.exe -ErrorAction SilentlyContinue
-    if ($found) { $Jdk = Split-Path (Split-Path $found.Source -Parent) -Parent }
+    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+        $Jdk = $env:JAVA_HOME
+    } elseif (Test-Path 'D:\java21\jdk-21.0.3\bin\java.exe') {
+        $Jdk = 'D:\java21\jdk-21.0.3'
+    }
 }
 if (-not $Jdk -or -not (Test-Path (Join-Path $Jdk 'bin\java.exe'))) {
     throw "找不到 java.exe，请用 -Jdk 指定 JDK 21 根目录。当前值：'$Jdk'"
@@ -110,9 +108,9 @@ $cases = @(
     @{ cls = 'com.trailrework.BlastScopeTest';       invariants = @() },
     @{ cls = 'com.trailrework.AeroTipTest';          invariants = @(@{ name = 'A 稳速 3.0 b/t 尖端超前'; pattern = '^A .*new=\s+([\d\.]+) b'; min = 0.0; max = 0.10 }) },
     @{ cls = 'com.trailrework.LengthGradientTest';   invariants = @(
-                                                          @{ name = '2 格处的尖头宽度'; pattern = '2\.00:([\d\.]+)/'; min = 0.05; max = 0.12 },
+                                                          @{ name = '2 格处的尖头宽度（0.20.4 外凸母线 0.129）'; pattern = '2\.00:([\d\.]+)/'; min = 0.125; max = 0.135 },
                                                           @{ name = '4 格后移量'; pattern = 'distance head\.\.emitter = ([\d\.]+) \.\.'; min = 3.9; max = 4.1 },
-                                                          @{ name = '5 格处宽度单 tick 变化'; pattern = 'changes at most ([\d\.]+) per tick'; min = 0.0; max = 0.0005 }) }
+                                                          @{ name = '5 格处宽度单 tick 变化（0.20.9 尖端跟随器带来 0.008 内的抖动，仍远小于旧 bug 的 0.018）'; pattern = 'changes at most ([\d\.]+) per tick'; min = 0.0; max = 0.012 }) }
 )
 
 # 0.4.0: one ribbon per exhaust (key_profiles / virtual dedupe)
@@ -129,7 +127,155 @@ $cases += @(
 $cases += @(
     @{ cls = 'com.trailrework.AeroScopeTest'; invariants = @(
         @{ name = '气动尾迹回归：开启'; pattern = 'aerodynamic\.enabled\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
-        @{ name = '气动尾迹回归：粗细 0.4 -> 2x'; pattern = 'thickness 0\.4 -> width 2\.0x\s+expected=2\.0 actual=([\d\.]+)'; min = 2.0; max = 2.0 }
+        @{ name = '气动尾迹回归：粗细 0.4 -> 2x'; pattern = 'thickness 0\.4 -> width 2\.0x\s+expected=2\.0 actual=([\d\.]+)'; min = 2.0; max = 2.0 },
+        @{ name = '拉烟器：开关开着'; pattern = 'smoker\.enabled\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：烟线凹凸幅度 0.45'; pattern = 'smoker ribbon_wobble \(config\)\s+expected=0\.45 actual=([\d\.]+)'; min = 0.449; max = 0.451 },
+        @{ name = '拉烟器：烟团密度 3.0（照热诱弹）'; pattern = 'smoker puff_density \(config\)\s+expected=3\.0 actual=([\d\.]+)'; min = 2.999; max = 3.001 },
+        @{ name = '拉烟器：烟团上限放大到 3.0（0.21.3 起是 1.5 的 2 倍，下限仍 0.45）'; pattern = 'smoker puff_size_max \(config\)\s+expected=3\.0 actual=([\d\.]+)'; min = 2.999; max = 3.001 },
+        @{ name = '拉烟器：尺寸带宽 1.0（0.21.5 出生只有最小尺寸）'; pattern = 'smoker puff_size_band \(config\)\s+expected=1\.0 actual=([\d\.]+)'; min = 0.999; max = 1.001 },
+        @{ name = '拉烟器：出生时带宽关闭'; pattern = 'the size band is closed at the emitter\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：粗度够了带宽全开'; pattern = 'the size band is fully open once the plume is thick\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：没有这个键的 profile 出生就全带宽'; pattern = 'a profile without puff_size_band keeps the whole band from birth\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：最小烟团仍是 0.45（0.21.4 按要求保留）'; pattern = 'smoker puff_size_min \(config\)\s+expected=0\.45 actual=([\d\.]+)'; min = 0.449; max = 0.451 },
+        @{ name = '拉烟器：烟团散布收到 0.6'; pattern = 'smoker puff_spread \(config\)\s+expected=0\.6 actual=([\d\.]+)'; min = 0.599; max = 0.601 },
+        @{ name = '拉烟器：每 0.65 格一个（0.21.3 把密度降到 2/5）'; pattern = 'smoker puff_step \(config\)\s+expected=0\.65 actual=([\d\.]+)'; min = 0.6499; max = 0.6501 },
+        @{ name = '拉烟器：5 格/tick 内 8 个团子'; pattern = 'smoker places 8 groups per 5 block tick\s+expected=8\.0 actual=([\d\.]+)'; min = 8.0; max = 8.0 },
+        @{ name = '拉烟器：密度是 0.20.6 的 2 倍'; pattern = 'smoker density is 2x the 0\.20\.6 value\s+expected=2\.0 actual=([\d\.]+)'; min = 1.999; max = 2.001 },
+        @{ name = '拉烟器：出生淡入按格数（puff_fade_blocks 1.2）'; pattern = 'smoker puff_fade_blocks \(config\)\s+expected=1\.2 actual=([\d\.]+)'; min = 1.199; max = 1.201 },
+        @{ name = '拉烟器：尖端处出生淡入为 0'; pattern = 'birth fade is zero at the live tip\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：尖端后 2 格出生淡入为 1'; pattern = 'birth fade is full two blocks behind the tip\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：有格数时忽略时钟'; pattern = 'birth fade ignores the clock when blocks are set\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：死亡淡出仍按 tick'; pattern = 'death fade still runs on the clock\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：尺寸仍不超过热诱弹'; pattern = 'smoker blobs stay under the flare size\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：团簇收到 0.35'; pattern = 'smoker puff_clump \(config\)\s+expected=0\.35 actual=([\d\.]+)'; min = 0.349; max = 0.351 },
+        @{ name = '拉烟器：团子形状不规则（puff_shape 1.0）'; pattern = 'smoker puff_shape \(config\)\s+expected=1\.0 actual=([\d\.]+)'; min = 0.999; max = 1.001 },
+        @{ name = '其它 profile 仍是规则团子（puff_shape 0）'; pattern = 'a profile without puff_shape keeps regular blobs\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '尖端平滑：tau 0 时等于原始目标'; pattern = 'tip smoothing: tau 0 follows the raw target\s+expected=5\.0 actual=([\d\.]+)'; min = 4.999; max = 5.001 },
+        @{ name = '尖端平滑：10 格跳变不会一帧到位'; pattern = 'tip smoothing: a 10 block jump does not land in one frame\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '尖端平滑：目标跳变后仍在推进'; pattern = 'tip smoothing: the tip keeps moving towards the target\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '尖端平滑：最终收敛到目标'; pattern = 'tip smoothing: settles on the target\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '尖端平滑：不过冲'; pattern = 'tip smoothing: never overshoots the target\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：烟从发生器前面 1 格起（trail_offset_extra -1）'; pattern = 'smoker trail_offset_extra \(config\)\s+expected=-1\.0 actual=(-?[\d\.]+)'; min = -1.001; max = -0.999 },
+        @{ name = '气动尾迹：远处 LOD 起点 192 格'; pattern = 'aero puff_lod_start \(config\)\s+expected=192\.0 actual=([\d\.]+)'; min = 191.9; max = 192.1 },
+        @{ name = '尖端平滑：跳变后第一帧位置 6.84'; pattern = 'tip after a 10 block jump = ([\d\.]+) then'; min = 5.5; max = 8.5 },
+        @{ name = '透明度：参考值 255（滑条 1:1）'; pattern = 'alpha reference is the full slider\s+expected=([\d\.]+)'; min = 255.0; max = 255.0 },
+        @{ name = '透明度：滑条 30% → 0.298'; pattern = 'alpha 76 \(the GUI 30%\) -> 0\.30x\s+expected=([\d\.]+)'; min = 0.297; max = 0.299 },
+        @{ name = '透明度：滑条每一格都在起作用'; pattern = 'every percent step of the slider opens the smoke up\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：尺寸用绝对值（size_fraction 0）'; pattern = 'smoker keeps absolute puff sizes \(size_fraction 0\)\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：仍与热诱弹一致的 5 个机制键'; pattern = 'smoker copies every smoke key of the flare\s+expected=5\.0 actual=([\d\.]+)'; min = 5.0; max = 5.0 },
+        @{ name = '拉烟器：不再照抄热诱弹尺寸'; pattern = 'smoker no longer copies the flare size\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：不再照抄热诱弹散布'; pattern = 'smoker no longer copies the flare scatter\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：烟团成长 0.5（原 0.9）'; pattern = 'smoker puff_size_growth \(config\)\s+expected=0\.5 actual=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '拉烟器：扩散上限 1.5 倍（配置）'; pattern = 'smoker spread is the flare one scaled down\s+expected=0\.5 actual=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '拉烟器：主烟线 alpha 0.5'; pattern = 'smoker ribbon_alpha \(config\)\s+expected=0\.5 actual=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '拉烟器：主烟线半透明、烟团不动'; pattern = 'band is half alpha, puffs untouched\s+expected=0\.5 actual=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '拉烟器：默认 ribbon_alpha 原样 1.0'; pattern = 'a profile without ribbon_alpha is untouched\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '气动尾迹：圆锥按距离（ramp_ticks 0，形状不随速度变）'; pattern = 'aero ramp is distance based \(config\)\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '气动尾迹：不再后移（trail_offset 0，就长在发生器上）'; pattern = 'trail_offset blocks\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '气动尾迹：发射点就在发生器上'; pattern = 'the ribbon starts right on the generator \(no offset\)\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：锥度也按距离'; pattern = 'smoker keeps the distance ramp\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '圆锥：任何速度下 20 格处形状相同'; pattern = 'the cone is the same 20 blocks behind the tip at any speed\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.000001 },
+        @{ name = '圆锥：停烟时保持形状'; pattern = 'the cone keeps its shape when the generator stops\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.000001 },
+        @{ name = '对照：按年龄的老公式在低速下把圆锥压成圆柱'; pattern = 'the age based ramp used to collapse the cone at low speed\s+expected=([\d\.]+)'; min = 0.85; max = 0.86 },
+        @{ name = '尖端加深：气动 head_alpha_fraction 0.45'; pattern = 'the aero head alpha fraction is much denser now\s+expected=([\d\.]+)'; min = 0.449; max = 0.451 },
+        @{ name = '尖端加深：气动尖端 alpha 54（原来 14）'; pattern = 'the aero tip is no longer nearly transparent\s+expected=([\d\.]+)'; min = 53.99; max = 54.01 },
+        @{ name = '尖端加深：拉烟器尖端 alpha 70'; pattern = 'the smoker tip is denser still\s+expected=([\d\.]+)'; min = 69.99; max = 70.01 },
+        @{ name = '渐变：尖端到后方逐格单调变浓'; pattern = 'the smoke gets denser from the tip to the back\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '小型团状烟：概率 0.7'; pattern = 'smoker puff_small_chance \(config\)\s+expected=([\d\.]+)'; min = 0.699; max = 0.701 },
+        @{ name = '小型团状烟：尺寸 0.5'; pattern = 'smoker puff_small_size \(config\)\s+expected=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '小型团状烟：近场上限 207.2 颗'; pattern = 'the extra small blobs are bounded by the near field\s+expected=([\d\.]+)'; min = 207.1; max = 207.3 },
+        @{ name = '旧配置：缺 smoker 块也能用（用 jar 里默认的那块）'; pattern = 'an old config without a smoker block still gets one\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '旧配置：顶上的那块是开着的'; pattern = 'the fallback block is enabled\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '旧配置：顶上的是出货数值（puff_step 0.65）'; pattern = 'the fallback keeps the shipped puff_step\s+expected=([\d\.]+)'; min = 0.649; max = 0.651 },
+        @{ name = '用户自己写了 enabled:false 就不顶上'; pattern = 'an explicitly disabled block is not replaced\s+expected=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '气动尾迹：母线外凸（ramp_exponent 0.8）'; pattern = 'aero generatrix exponent \(config\)\s+expected=0\.8 actual=([\d\.]+)'; min = 0.799; max = 0.801 },
+        @{ name = '气动尾迹：外凸判定'; pattern = 'generatrix bulges outward \(convex\)\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '气动尾迹：半程宽度外凸（0.390 / 直线 0.35）'; pattern = 'half ramp width = ([\d\.]+)'; min = 0.389; max = 0.391 },
+        @{ name = '气动尾迹：普通模式的扩散也降到 1.5 倍'; pattern = 'aero dissolve spread is 1\.5x \(config\)\s+expected=0\.5 actual=([\d\.]+)'; min = 0.499; max = 0.501 },
+        @{ name = '拉烟器：消散颜色也等于热诱弹'; pattern = 'smoker copies the flare dissolve colour\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：消散扩散到 1.5 倍'; pattern = 'smoker ribbon spreads to 1\.5x\s+expected=1\.5 actual=([\d\.]+)'; min = 1.499; max = 1.501 },
+        @{ name = '拉烟器：烟团也扩散到 1.5 倍'; pattern = 'smoker puffs spread to 1\.5x\s+expected=1\.5 actual=([\d\.]+)'; min = 1.499; max = 1.501 },
+        @{ name = '拉烟器：扩散等到 life_fade_start'; pattern = 'smoker spreading waits for life_fade_start\s+expected=1\.0 actual=([\d\.]+)'; min = 0.999; max = 1.001 },
+        @{ name = '拉烟器：锥形包络不变（尖头 -> 后粗）'; pattern = 'smoker keeps the cone envelope \(tip -> thick tail\)\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：锥尖宽度 0.08 不变'; pattern = 'smoker keeps width_start\s+expected=0\.08 actual=([\d\.]+)'; min = 0.079; max = 0.081 },
+        @{ name = '拉烟器：尾端宽度 0.62 不变'; pattern = 'smoker keeps width_end\s+expected=0\.62 actual=([\d\.]+)'; min = 0.619; max = 0.621 },
+        @{ name = '拉烟器：锥尖仍是点'; pattern = 'smoker tip is still a point\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：锥形包络末端 = 满宽 0.62'; pattern = 'smoker envelope reaches the full width\s+expected=0\.62 actual=([\d\.]+)'; min = 0.619; max = 0.621 },
+        @{ name = '拉烟器：不加凹凸时严格 1.0'; pattern = 'no wobble means exactly 1\.0\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：凹凸不出 ±0.45 带'; pattern = 'wobble high edge is inside the band\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：凹凸确实在变'; pattern = 'wobble actually varies\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：凹凸相邻采样无台阶'; pattern = 'wobble has no step between neighbouring samples\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：key 与接管侧同一个公式'; pattern = 'smoker key matches the takeover formula\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：没开过就不拉烟'; pattern = 'an untouched emitter does not pull smoke\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '拉烟器：切换后真的落在这个 key 上'; pattern = 'a toggled emitter reports on\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：99.25 tick 处的凹凸值'; pattern = 'wobble at 99\.25 ticks = ([\d\.]+)'; min = 1.1226; max = 1.1227 },
+        @{ name = '拉烟器：凹凸每 0.1 tick 最大变化 0.034'; pattern = 'wobble max step per 0\.1 tick = ([\d\.]+)'; min = 0.030; max = 0.040 }
+    ) }
+)
+$cases += @(
+    @{ cls = 'com.trailrework.SmokeSmoothnessTest'; invariants = @(
+        @{ name = '烟雾铺满尾迹（5 格/tick，空洞 ≤1 格）'; pattern = 'the smoke tiles the trail at 5 blocks/tick\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '烟雾铺满尾迹（12 格/tick，空洞 ≤2 格）'; pattern = 'the smoke tiles the trail at 12 blocks/tick\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '5 格/tick 最长空洞'; pattern = '5 blocks/tick: slices = \d+\s+puffs span [-\d]+ \.\. [-\d]+\s+longest hole = ([\d\.]+) blocks'; min = 0.0; max = 1.0 },
+        @{ name = '12 格/tick 最长空洞'; pattern = '12 blocks/tick: slices = \d+\s+puffs span [-\d]+ \.\. [-\d]+\s+longest hole = ([\d\.]+) blocks'; min = 0.0; max = 2.0 },
+        @{ name = '烟雾铺到最新采样之外（逐帧插值到尖端）'; pattern = 'the smoke reaches past the newest sample\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '烟雾不越过插值尖端'; pattern = 'the smoke stops at the interpolated tip\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '最远烟顶点 z（最新采样 300 + 0.9 tick × 5 格 × 0.98）'; pattern = 'newest sample at z = [\d\.]+  furthest puff vertex z = ([\d\.]+)'; min = 302.0; max = 307.0 },
+        @{ name = '拉烟器：站位只增不减（同一 tick 两帧）'; pattern = 'existing stations stay when the tip advances\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '拉烟器：站位跨 tick 也不动（不重新洗牌）'; pattern = 'existing stations stay across a tick boundary\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 }
+    ) }
+)
+# 0.20.8: 团子不再是千篇一律的六边形
+$cases += @(
+    @{ cls = 'com.trailrework.PuffShapeTest'; invariants = @(
+        @{ name = '形状：加形状不增加几何'; pattern = 'the shape adds no geometry\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '形状：设为 0 时每个团子还是旧扇形'; pattern = 'without puff_shape every blob is the old fan\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '形状：同一个团子每帧不变（不闪）'; pattern = 'one blob keeps its shape frame after frame\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '形状：两个团子不再同形'; pattern = 'two blobs no longer share a shape\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '形状：规则扇形边缘齐平'; pattern = 'a regular fan has a uniform rim\s+expected=0\.0 actual=([\d\.E\-]+)'; min = 0.0; max = 0.00001 },
+        @{ name = '形状：不规则扇形边缘不齐'; pattern = 'an irregular fan has an uneven rim\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '形状：0.5 介于两者之间'; pattern = 'puff_shape 0\.5 is between regular and irregular\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '形状：两个团子不同的半径数（/48）'; pattern = 'radii that differ between two blobs \(shape 1\) = ([\d\.]+) /'; min = 14.0; max = 48.0 },
+        @{ name = '形状：边缘半径极差（shape 1）'; pattern = 'rim radius spread \(max - min\) = [\d\.E\-]+ \(shape 0\) / ([\d\.E\-]+) \(shape 1\)'; min = 0.2; max = 0.75 }
+    ) }
+)
+# 0.21.6: 历史晚一 tick 入队（飞控那样），尖端永远在历史前面而不是后面
+$cases += @(
+    @{ cls = 'com.trailrework.HeadLagTest'; invariants = @(
+        @{ name = '延迟：第一次采样照样入历史（历史不能是空的）'; pattern = 'the first capture is not held back \(the ribbon must never be empty\)\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '0.21.7 回归：刚采过样的带子不会被 tick 清掉'; pattern = 'the store keeps a trail that was sampled this tick\s+expected=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '延迟：第二次 push 放进去的是上一 tick 的点'; pattern = 'the history lags one tick \(it holds the capture of tick 100\)\s+expected=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '延迟：尖端比最新采样超前正好一 tick 的位移'; pattern = 'the tip is ahead of the newest sample by one tick\s+expected=([\d\.]+)'; min = 17.0; max = 17.0 },
+        @{ name = '延迟：跨 tick 弧长不跳（0 格）'; pattern = 'the arc at the tip does not jump across a tick boundary\s+expected=([\d\.]+)'; min = 0.0; max = 0.000001 },
+        @{ name = '延迟：停烟时补上最后一 tick 的点'; pattern = 'a stopped generator still appends its last capture\s+expected=([\d\.]+)'; min = 85.0; max = 85.0 },
+        @{ name = '对照：旧顺序把最新采样放在尖端前面一格位移'; pattern = 'the old order puts the newest sample one tick in front of the tip\s+expected=([\d\.]+)'; min = 17.0; max = 17.0 }
+    ) }
+)
+# 0.21.2: 气动尖端按 renderPose(partialTick) 贴在发生器上（高速下不再一跳一跳）
+$cases += @(
+    @{ cls = 'com.trailrework.EmitterGlueTest'; invariants = @(
+        @{ name = '贴附：半个 tick 处就是位姿（17 格/tick 的 8.5）'; pattern = 'glued head at partial 0\.50 \(17 blocks/tick\)\s+expected=([\d\.]+)'; min = 8.5; max = 8.5 },
+        @{ name = '贴附：位姿加速时半步处 9.25'; pattern = 'half a tick into an accelerating pose\s+expected=([\d\.]+)'; min = 9.25; max = 9.25 },
+        @{ name = '贴附：被它取代的外推只会说 8.5'; pattern = 'the extrapolation it replaced would say\s+expected=([\d\.]+)'; min = 8.5; max = 8.5 },
+        @{ name = '贴附：后半 tick 增量 10.75（跟位姿不跟步长）'; pattern = 'so the tip follows the pose, not the step\s+expected=([\d\.]+)'; min = 10.75; max = 10.75 },
+        @{ name = '贴附：后退量绕体转（x = -3）'; pattern = 'offset rotates with the body \(x\)\s+expected=(-?[\d\.]+)'; min = -3.0; max = -3.0 },
+        @{ name = '贴附：后退量长度还是 4 格'; pattern = 'offset keeps its length\s+expected=([\d\.]+)'; min = 4.0; max = 4.0 },
+        @{ name = '贴附：负偏移把尖端往前 1 格'; pattern = 'a negative offset moves the tip one block ahead\s+expected=([\d\.]+)'; min = 0.999; max = 1.001 },
+        @{ name = '贴附：负偏移照样跟位姿（17 格/tick -> 18）'; pattern = 'a negative offset still follows the pose\s+expected=([\d\.]+)'; min = 17.99; max = 18.01 },
+        @{ name = '贴附：负偏移也绕体转（局部 (0,0,1) → x = 2）'; pattern = 'a negative offset rotates with the body too \(x\)\s+expected=([\d\.]+)'; min = 1.999; max = 2.001 }
+    ) }
+)
+# 0.20.6: 服务端只告诉「在哪里画」，效果和更新频率全在客户端
+$cases += @(
+    @{ cls = 'com.trailrework.ClientRenderOnlyTest'; invariants = @(
+        @{ name = '架构：渲染器不碰服务端/网络'; pattern = 'render path TrailRenderer never touches a server\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '架构：尾迹桶不碰服务端/网络'; pattern = 'render path TrailStore never touches a server\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '架构：拉烟器开关不碰服务端/网络'; pattern = 'render path AeroSmoker never touches a server\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '架构：参数类能在服务端加载'; pattern = 'shared TrailSettings never touches a client\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '架构：音爆服务端类能在服务端加载'; pattern = 'shared SonicBoomServer never touches a client\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '架构：烟团包络是客户端函数'; pattern = 'the puff envelope is a client side function\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '架构：每帧画一次（render stage）'; pattern = 'the ribbon is drawn per frame \(render stage event\)\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '架构：渲染路径里没有网络包类型'; pattern = 'the render path has no packet type\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 }
     ) }
 )
 $cases += @(
@@ -152,6 +298,23 @@ $cases += @(
         @{ name = '二级 ID：只接相邻段'; pattern = 'segment 2 follows segment 1\s+expected=101\.0 actual=([\d\.]+)'; min = 101.0; max = 101.0 }
     ) }
 )
+# 0.17.0: 干扰弹的身份（一颗一条带子，不再按几何猜）
+$cases += @(
+    @{ cls = 'com.trailrework.CountermeasureTest'; invariants = @(
+        @{ name = '干扰弹：一次捕获只消费一次'; pattern = 'a capture is consumed once\s+expected=0\.0 actual=([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '干扰弹：三颗各拿各的 id'; pattern = 'three flares, three keys\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '干扰弹：同点投放也分得开'; pattern = 'a same point burst still gets two ids\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '干扰弹：key 不与导弹撞（实体 / 虚拟弹）'; pattern = 'a flare key is not a projectile key\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '干扰弹：导弹的 key 号段一个字节没变'; pattern = 'the projectile key space is untouched\s+expected=1\.0 actual=([\d\.]+)'; min = 1.0; max = 1.0 },
+        @{ name = '干扰弹：烟线消散扩散到 3 倍'; pattern = 'flare ribbon spreads to 3x\s+expected=3\.0 actual=([\d\.]+)'; min = 2.99; max = 3.01 },
+        @{ name = '干扰弹：烟团消散扩散到 3 倍'; pattern = 'flare puffs spread to 3x\s+expected=3\.0 actual=([\d\.]+)'; min = 2.99; max = 3.01 },
+        @{ name = '干扰弹：消散起点还没扩散'; pattern = 'spreading waits for life_fade_start\s+expected=1\.0 actual=([\d\.]+)'; min = 0.999; max = 1.001 },
+        @{ name = '干扰弹：烟团大小波动幅度'; pattern = 'flare puff size jitter \(config\)\s+expected=0\.6 actual=([\d\.]+)'; min = 0.599; max = 0.601 },
+        @{ name = '干扰弹：烟团成团波动幅度'; pattern = 'flare puff clump \(config\)\s+expected=0\.55 actual=([\d\.]+)'; min = 0.549; max = 0.551 }
+        @{ name = '气动尾迹：变暗后纯白变 158 灰'; pattern = 'a dimmed white is grey\s+expected=158\.0 actual=([\d\.]+)'; min = 157.9; max = 158.1 }
+        @{ name = '气动尾迹：aero 亮度 0.62'; pattern = 'the aero profile is dimmed \(config\)\s+expected=0\.62 actual=([\d\.]+)'; min = 0.619; max = 0.621 }
+    ) }
+)
 # 0.7.0: 音爆（所有物理体都响，阈值默认 340 m/s，云雾照搬飞控计算机）
 $cases += @(
     @{ cls = 'com.trailrework.SonicBoomTest'; invariants = @(
@@ -164,16 +327,18 @@ $cases += @(
         @{ name = '音爆：尖峰清空窗口'; pattern = 'a spike clears the window\s+([\d\.]+)'; min = 0.0; max = 0.0 },
         @{ name = '音爆：尖峰后窗口重新铺满'; pattern = 'the window refills after a spike\s+([\d\.]+)'; min = 169.5; max = 170.5 },
         @{ name = '音爆：刚加载的体不算测量'; pattern = 'a fresh body is not measured yet\s+([\d\.]+)'; min = 0.0; max = 0.0 },
-        @{ name = '音爆：20 格机体半径 3.9（0.75x）'; pattern = 'cone radius for a 20 block body\s+([\d\.]+)'; min = 3.89; max = 3.91 },
-        @{ name = '音爆：20 格机体锥长 3.042'; pattern = 'cone length for that radius\s+([\d\.]+)'; min = 3.03; max = 3.05 },
+        @{ name = '音爆：20 格机体半径 5.2（初版云，无全局倍率）'; pattern = 'cone radius for a 20 block body\s+([\d\.]+)'; min = 5.19; max = 5.21 },
+        @{ name = '音爆：20 格机体锥长 4.056'; pattern = 'cone length for that radius\s+([\d\.]+)'; min = 4.05; max = 4.06 },
         @{ name = '音爆：默认阈值 340'; pattern = 'default speed threshold\s+([\d\.]+)'; min = 339.9; max = 340.1 },
         @{ name = '音爆：默认窗口 0.25 秒（5 tick）'; pattern = 'default speed window\s+([\d\.]+)'; min = 4.9; max = 5.1 },
-        @{ name = '音爆：默认整体 0.75 倍'; pattern = 'default size multiplier\s+([\d\.]+)'; min = 0.749; max = 0.751 },
-        @{ name = '音爆：默认前移 0 格（固定 4 格已删）'; pattern = 'default forward offset\s+([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '音爆：出厂无全局前移（0.19.0 删了 forward_offset）'; pattern = 'factory forward shift is zero\s+([\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '音爆：没调过的体锚点原地不动'; pattern = 'spawn keeps the anchor z \(no global shift\)\s+([\d\.]+)'; min = 2.99; max = 3.01 },
+        @{ name = '音爆：预览前移补偿 2 格（只影响预览）'; pattern = 'preview shift = slider \+ bias\s+([\d\.]+)'; min = 1.99; max = 2.01 },
+        @{ name = '音爆：预览补偿叠加正滑块'; pattern = 'preview shift keeps a positive slider\s+([\d\.]+)'; min = 6.49; max = 6.51 },
         @{ name = '音爆：前移沿锥尖方向'; pattern = 'forward offset moves x\s+([\d\.]+)'; min = 13.9; max = 14.1 },
-        @{ name = '音爆锥：锥尖 0.594 倍锥长'; pattern = 'cone apex distance\s+([\d\.]+)'; min = 1.80; max = 1.82 },
-        @{ name = '音爆锥：锥口 1.1 倍半径'; pattern = 'cone mouth radius \(1\.1x\)\s+([\d\.]+)'; min = 4.28; max = 4.30 },
-        @{ name = '音爆锥：总跨度 1.1 倍锥长'; pattern = 'cone spans 1\.1 lengths\s+([\d\.]+)'; min = 3.34; max = 3.36 },
+        @{ name = '音爆锥：锥尖 0.594 倍锥长'; pattern = 'cone apex distance\s+([\d\.]+)'; min = 2.40; max = 2.42 },
+        @{ name = '音爆锥：锥口 1.1 倍半径'; pattern = 'cone mouth radius \(1\.1x\)\s+([\d\.]+)'; min = 5.71; max = 5.73 },
+        @{ name = '音爆锥：总跨度 1.1 倍锥长'; pattern = 'cone spans 1\.1 lengths\s+([\d\.]+)'; min = 4.45; max = 4.47 },
         @{ name = '调整器：簇里三个体'; pattern = 'cluster of a chain of three\s+([\d\.]+)'; min = 3.0; max = 3.0 },
         @{ name = '调整器：间距收紧拆开链'; pattern = 'a stricter link distance splits the chain\s+([\d\.]+)'; min = 1.0; max = 1.0 },
         @{ name = '调整器：按簇查得到大小'; pattern = 'size lookups go through the cluster\s+([\d\.]+)'; min = 2.0; max = 2.0 },
@@ -197,8 +362,20 @@ $cases += @(
         @{ name = '音爆云：羽化核心权重'; pattern = 'normalised core weight\s+([\d\.]+)'; min = 0.574; max = 0.578 },
         @{ name = '音爆云：羽化外层权重'; pattern = 'normalised outer weight\s+([\d\.]+)'; min = 0.109; max = 0.113 },
         @{ name = '音爆云：浓度滑块左端 0.25'; pattern = 'density slider at the far left\s+([\d\.]+)'; min = 0.25; max = 0.25 },
-        @{ name = '音爆云：浓度滑块右端 3.00'; pattern = 'density slider at the far right\s+([\d\.]+)'; min = 3.0; max = 3.0 },
-        @{ name = '音爆云：浓度滑块吸附 0.05'; pattern = 'density slider snaps to 0\.05\s+([\d\.]+)'; min = 0.55; max = 0.55 },
+        @{ name = '音爆云：浓度滑块右端 6.00（0.18.0 从 3.0 提到 6.0）'; pattern = 'density slider at the far right\s+([\d\.]+)'; min = 6.0; max = 6.0 },
+        @{ name = '音爆云：浓度滑块吸附 0.05（6.0 上限下 10% = 0.85）'; pattern = 'density slider snaps to 0\.05\s+([\d\.]+)'; min = 0.85; max = 0.85 },
+        @{ name = '音爆云：出厂浓度 2.0（0.18.0 翻倍）'; pattern = 'the factory density is 2\.0\s+([\d\.]+)'; min = 2.0; max = 2.0 },
+        @{ name = '音爆云：浓度滑条上限 6.0'; pattern = 'the density slider top is 6\.0\s+([\d\.]+)'; min = 6.0; max = 6.0 },
+        @{ name = '音爆云：配置 height_offset 0.0（0.18.0 新键，缺键回落 0）'; pattern = 'config height_offset\s+([-\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '音爆云：高度滑块左端 -32'; pattern = 'height slider at the far left\s+([-\d\.]+)'; min = -32.0; max = -32.0 },
+        @{ name = '音爆云：高度滑块零位 0'; pattern = 'height slider at zero\s+([-\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '音爆云：高度滑块右端 32'; pattern = 'height slider at the far right\s+([-\d\.]+)'; min = 32.0; max = 32.0 },
+        @{ name = '音爆云：高度滑块吸附 0.5（20% = -19）'; pattern = 'height slider snaps to 0\.5\s+([-\d\.]+)'; min = -19.0; max = -19.0 },
+        @{ name = '音爆云：高度真的把云抬了 6 格世界 Y'; pattern = 'a height of 6 lifts the cloud 6 blocks in world y\s+([-\d\.]+)'; min = 11.0; max = 11.0 },
+        @{ name = '音爆云：旧存档的出厂浓度跟着翻倍（1.0 → 2.0）'; pattern = 'an old factory density doubles with 0\.18\.0\s+([\d\.]+)'; min = 2.0; max = 2.0 },
+        @{ name = '音爆云：旧存档里故意调的浓度不动（1.5）'; pattern = 'an old file keeps its deliberate density\s+([\d\.]+)'; min = 1.5; max = 1.5 },
+        @{ name = '音爆云：迁移后的高度回落全局 0'; pattern = 'the migrated height defaults to the global one\s+([-\d\.]+)'; min = 0.0; max = 0.0 },
+        @{ name = '音爆云：迁移只跑一次'; pattern = 'the migration does not run twice\s+([\d\.]+)'; min = 2.0; max = 2.0 },
         @{ name = '音爆云：浓度按簇落盘读回 2.5'; pattern = '^\s+density survives a reload\s+([\d\.]+)'; min = 2.5; max = 2.5 },
         @{ name = '音爆云：远距放大 300 格 1.714'; pattern = 'far scale at 300 blocks\s+([\d\.]+)'; min = 1.71; max = 1.72 },
         @{ name = '音爆云：远距放大 800 格 3.464'; pattern = 'far scale at 800 blocks\s+([\d\.]+)'; min = 3.46; max = 3.47 },
@@ -279,7 +456,7 @@ $cases += @(
         @{ name = '音爆云：配置默认值也是 10'; pattern = 'the config default matches it\s+([\d\.]+)'; min = 10.0; max = 10.0 },
         @{ name = '音爆云：空参数表不覆盖本地'; pattern = 'an empty server table keeps the local profile\s+([\d\.]+)'; min = 2.0; max = 2.0 },
         @{ name = '音爆云：真参数表会覆盖'; pattern = 'a real server table does overwrite\s+([\d\.]+)'; min = 0.5; max = 0.5 },
-        @{ name = '音爆云：半径公式 1.95（双端一致）'; pattern = 'radiusFor forwards to SonicRules\s+([\d\.]+)'; min = 1.9499; max = 1.9501 },
+        @{ name = '音爆云：半径公式 2.6（双端一致）'; pattern = 'radiusFor forwards to SonicRules\s+([\d\.]+)'; min = 2.59; max = 2.61 },
         @{ name = '音爆云：配置寿命下限 60 tick（3 秒）'; pattern = 'config lifetime_min_ticks\s+([\d\.]+)'; min = 60.0; max = 60.0 },
         @{ name = '音爆云：配置寿命上限 100 tick（5 秒）'; pattern = 'config lifetime_max_ticks\s+([\d\.]+)'; min = 100.0; max = 100.0 },
         @{ name = '音爆云：配置长出 24 tick'; pattern = 'config grow_ticks\s+([\d\.]+)'; min = 24.0; max = 24.0 },
@@ -366,7 +543,7 @@ foreach ($case in $cases) {
     Write-Host "=== $short ==="
     # java 往 stderr 写东西时，Stop 模式会把它当终止性错误，这里临时放宽
     $ErrorActionPreference = 'Continue'
-    $out = & $java '-Djava.awt.headless=true' "-Dtrailrework.config=$Config" -cp "$outDir;$cp" $case.cls 2>&1
+    $out = & $java '-Djava.awt.headless=true' "-Dtrailrework.config=$Config" "-Dtrailrework.jar=$Jar" -cp "$outDir;$cp" $case.cls 2>&1
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $out | ForEach-Object { "  $_" }

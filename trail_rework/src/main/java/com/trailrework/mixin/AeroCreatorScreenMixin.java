@@ -1,10 +1,12 @@
 package com.trailrework.mixin;
 
+import com.trailrework.AeroSmoker;
 import com.trailrework.TrailConfig;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.Level;
@@ -16,42 +18,61 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Adds a trail lifetime control to Create: Flight Control's aerodynamic trail creator GUI.
+ * Adds two rows of controls to Create: Flight Control's aerodynamic trail creator GUI.
  *
- * <p>That mod's own "length" slider no longer drives anything (the ribbon now fades on time), so this
- * extra row carries the fade time instead and marks the length option as unavailable. The value is
- * stored client side, keyed by the emitter's block position, because the trail is a purely client
- * side visual - no packet or server change is involved.
+ * <ul>
+ *   <li><b>trail lifetime</b> (0.4.2): that mod's own "length" slider no longer drives anything (the ribbon
+ *       now fades on time), so the fade time lives in this row instead. Stored client side, keyed by the
+ *       emitter's block position.</li>
+ *   <li><b>smoker</b> (0.20.2, "la yan qi"): a per generator switch that draws this emitter's trail as
+ *       billowing smoke (lumpy ribbon, uneven puffs, spreading dissolve) instead of the smooth uniform cone.
+ *       The key comes from {@link AeroSmoker}, which finds the emitter block entity itself, so the switch
+ *       lands on the generator you are aiming at and follows it wherever the contraption flies.</li>
+ * </ul>
  *
- * <p>Reflection is used instead of a mixin superclass so this class needs no compile time reference
- * to the target mod.
+ * <p>Both values are purely client side (a trail is only ever drawn on the client), so no packet or server
+ * change is involved. Reflection is used instead of a mixin superclass so this class needs no compile time
+ * reference to the target mod.
  */
 @Pseudo
 @Mixin(targets = "ace.flight.neoforge.client.sonic.AerodynamicTrailCreatorScreen", remap = false)
 public abstract class AeroCreatorScreenMixin {
    @Inject(method = "init", at = @At("TAIL"))
-   private void trailrework$addLifetimeRow(CallbackInfo ci) {
+   private void trailrework$addAeroRows(CallbackInfo ci) {
       Object screen = this;
-      int left = trailrework$int(screen, "leftPos") + 16;
-      int top = trailrework$int(screen, "topPos") + 128;
+      int left = trailrework$int(screen, "leftPos");
+      int top = trailrework$int(screen, "topPos");
+      // 0.20.2：整行挪到 y+152 的空带里。原来那行在 y+128，正好压在飞控自己的「默认 / 模型」按钮
+      // （y+133..151）上面，两个按钮被我们挡住了一半 —— 现在 152..170 是真正的空白，谁也不压。
+      int row = top + 152;
 
       Button minus = Button.builder(Component.literal("-"), button -> trailrework$cycle(-10))
-         .bounds(left, top, 20, 18)
-         .build();
-      Button plus = Button.builder(Component.literal("+"), button -> trailrework$cycle(10))
-         .bounds(left + 22, top, 20, 18)
+         .bounds(left + 16, row, 20, 18)
          .build();
       Button value = Button.builder(trailrework$label(), button -> trailrework$cycle(10))
-         .bounds(left + 46, top, 96, 18)
+         .bounds(left + 38, row, 80, 18)
+         .tooltip(Tooltip.create(Component.literal("留在这个发生器里的时间（10 tick 一档）。飞控的『长度』滑条不再驱动尾迹，改由这里决定")))
          .build();
-      Button unavailable = Button.builder(Component.literal("长度: 不可用"), button -> { })
-         .bounds(left + 148, top, 88, 18)
+      Button plus = Button.builder(Component.literal("+"), button -> trailrework$cycle(10))
+         .bounds(left + 120, row, 20, 18)
          .build();
+      Button smoker = Button.builder(trailrework$smokerLabel(), button -> {
+         AeroSmoker.toggleNearest(Minecraft.getInstance().player);
+         button.setMessage(trailrework$smokerLabel());
+      })
+         .bounds(left + 146, row, 110, 18)
+         .tooltip(Tooltip.create(Component.literal("拉烟器：把这一台发生器的尾迹换成拉烟 —— 尖头到后段变粗的形状不变，只是烟线凹凸不平、冒出大小不一的烟团，消散时扩散变淡。关掉就回到原来的平滑细烟。只影响你正对着的那一台")))
+         .build();
+      smoker.active = TrailConfig.aeroSmokerFeature();
 
       trailrework$add(screen, minus);
-      trailrework$add(screen, plus);
       trailrework$add(screen, value);
-      trailrework$add(screen, unavailable);
+      trailrework$add(screen, plus);
+      trailrework$add(screen, smoker);
+   }
+
+   private Component trailrework$smokerLabel() {
+      return Component.literal("拉烟器: " + AeroSmoker.stateLabel(AeroSmoker.nearestKey(Minecraft.getInstance().player)));
    }
 
    private Component trailrework$label() {

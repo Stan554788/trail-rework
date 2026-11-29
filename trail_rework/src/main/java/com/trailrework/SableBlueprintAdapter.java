@@ -212,11 +212,15 @@ final class SableBlueprintAdapter {
          return;
       }
 
+      TrailConfig.SonicBoomSettings settings = TrailConfig.sonicBoom();
+      double globalHeight = settings == null ? 0.0 : settings.heightOffset;
       SonicProfiles.put(
          body.toString(),
          null,
          profile.getDouble("size"),
          profile.getDouble("forward"),
+         // 0.18.0：老蓝图没有 height 这一项，回落到全局高度（= 0），不会把云抬飞
+         profile.contains("height") ? profile.getDouble("height") : globalHeight,
          profile.getDouble("taper"),
          SonicProfiles.apexIndex(profile.getString("apex")),
          profile.getDouble("density")
@@ -258,6 +262,7 @@ final class SableBlueprintAdapter {
       entry.putString("uuid", source.toString());
       entry.putDouble("size", profile.size);
       entry.putDouble("forward", profile.forward);
+      entry.putDouble("height", profile.height);
       entry.putDouble("taper", profile.taper);
       entry.putString("apex", SonicProfiles.APEX_KEYS[SonicProfiles.clampApex(profile.apex)]);
       entry.putDouble("density", profile.density);

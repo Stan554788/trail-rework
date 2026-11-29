@@ -3873,3 +3873,1959 @@ static SableSubLevels.Body get(UUID id) { ... }
 2. 蓝图放到新位置后，锥子的大小 / 长度 / 前移量还在（原来是全回默认值）；
 3. 服务端每 20 tick 的 PROBE 日志里 `bodies=` 正常、`blueprint=ok`；
 4. `/trailrework` 是客户端命令，服务端没有；服务端只会在日志里看到它自己的 `server sonic:` 行。
+
+## 五十一、0.17.0 / 0.17.1：热诱弹尾迹按「实体身份」分开（**只影响热诱弹**）
+
+> ⚠ **先把范围钉死**：有毛病的只有**热诱弹**，而且只在**热诱弹之间**（一次投放的几颗互相串带子，
+> 带子在两颗弹之间来回折返，散开后又并成一条）。导弹尾迹、气动尾迹、音爆云、爆炸都不在范围内。
+> 0.17.0 交接时我把诊断写错过一次（当成「导弹 ↔ 热诱弹」），还顺手改了导弹侧的文件；**0.17.1 已按本节
+> 重写并把导弹侧全部回退**——`MissileTrailLink.java` 现在与 0.16.2 **逐字节相同**。纠偏过程见 §52。
+
+### 51.1 现象与根因：热诱弹 ↔ 热诱弹
+
+现象（玩家原话）：一次投放的好几颗热诱弹，尾迹在彼此的弹道之间**来回跳 / 回退**，投放散开后**并成一条**。
+
+根因不是渲染，是「归属」：火控的虚拟热诱弹在客户端没有实体，它只调
+`VirtualRocketParticles.countermeasure(level, position, camera)` —— 参数里<b>只有坐标</b>，没有 id。
+0.16.2 拿到坐标以后只能按「本 tick 还没被占用的最近链」分派（`ParticleTrailFeed.flareChain`，
+`FLARE_LINK_RADIUS = 24`、`FLARE_LINK_TIMEOUT_TICKS = 10`）：
+
+- 一次投放的几颗干扰弹彼此只隔一两格、速度也几乎一样，**距离判据在这种几何下没有信息量**：
+  这一 tick 把 A 的样本算给了 B 的链，下一 tick 又换回来 —— 同一条带子在两颗弹之间折返，
+  看上去就是「互串 / 走回头路」；
+- 投放散开（或样本找不到“空闲链”）时就另起一条，几条并成一条（并轨）。
+
+所以热诱弹这一路有一条铁律：**几颗几乎重合的弹体之间，「最近」不等于「同一颗」，没有身份就必然互串**，
+半径怎么调都不对。
+
+### 51.2 身份在哪儿：`MissileLongRangeEffects.renderCountermeasureTrail(Entity)`
+
+读火控 1.0.5beta3 的源码树（`tmp_fc105_src`）确认了三件事：
+
+- `acceptCountermeasureSalvo` → `acceptRemoteState` 给每颗远程干扰弹建一个 proxy 实体
+  （`type.create(level)` + `setId(nextProxyId--)`，从 `-1000000` 往下），但因为
+  `detachedFromClientChunks = ... || MianbaoCountermeasureCompat.isCountermeasure(proxy)` 恒为 **true**，
+  `level.addEntity(proxy)` 那一行永远不执行 —— **proxy 从不进 level 的实体表**。所以实体驱动看不见它，
+  这也是它只有粒子这一条路的原因。
+- 每 tick 在 `MissileLongRangeEffects.tick` 里对 `detachedFromClientChunks` 的 visual 调
+  `onMissileRendered(visual.entity)`；命中干扰弹类型时进 `renderCountermeasureTrail(Entity countermeasure)`
+  （`private static void`，`javap -p` 对 1.0.5beta3 核对过），`LAST_TRAIL_TICK` 保证**一颗干扰弹一 tick 只上报一次**。
+- **调用者手里就有那颗 proxy 实体**，就在 `VirtualRocketParticles.countermeasure(...)` 前几行；上报的位置
+  `MianbaoMissileCompat.getWorldPosition(countermeasure)` 也是同一次求值的结果。
+
+于是新增 `CountermeasureIdentityMixin`（`@Pseudo` + `require = 0`）：
+
+```java
+@Mixin(targets = "com.hooya.stabilizedturret.client.MissileLongRangeEffects", remap = false)
+public abstract class CountermeasureIdentityMixin {
+   @Inject(method = "renderCountermeasureTrail(Lnet/minecraft/world/entity/Entity;)V", at = @At("HEAD"), require = 0)
+   private static void trailrework$rememberCountermeasure(Entity countermeasure, CallbackInfo ci) {
+      CountermeasureFeed.remember(countermeasure.getId(), countermeasure.position(), level.getGameTime());
+   }
+}
+```
+
+它**不改**原方法的任何行为：位置、相机距离门（`distanceToSqr <= 1024` 时本地那颗仍走自己的粒子）、
+`LAST_TRAIL_TICK` 限流全部照旧；紧接着 `VirtualRocketParticlesMixin`（0.6.0 起就有）照旧 `cancel` 掉火控
+自己那套粒子并调 `TrailConfig.onVirtualCountermeasure` —— 捕获在这一刻被消费。
+
+### 51.3 号段与消费规则
+
+| 号段 | 谁 | 谁在用 |
+|---|---|---|
+| `0x8000_0000` | **干扰弹（0.17.x 新增）** | `CountermeasureFeed.flareKey(entityId)`，**只属于热诱弹这一路** |
+| `0x4000_0000` / `0x6000_0000` / `0x5000_0000` / `0x7000_0000` | 导弹实体 / 火控虚拟弹 / 铸造 / demo | `MissileTrailLink`（这一轮**一个字节没改**） |
+
+一颗干扰弹 = 一个 key = 一条 `TrailStore` 带子，所以「两颗热诱弹互换带子」在结构上就不可能
+（不是靠判定收窄，是靠 key 不同）。
+
+消费规则（`CountermeasureFeed.take`）：
+
+- **只在本 tick 的捕获里找**（`mark.tick() == now`），上一 tick 的捕获不许被下一颗弹拿走；
+- 取**位置最近**的那一个（容差 2 格，火控给的是世界位置，可能带物理体变换），取到就**销掉**；
+- 于是「捕获 → 上报」严格一一对应：同一次投放的几颗（哪怕同点）也各拿各的 id，不会来回折返；
+- 捕获按 `(entityId, tick)` 去重 —— 真实干扰弹实体每帧都会经过这个方法（渲染线程），**一帧不是一次新的投放**；
+- **没有捕获就返回 0**，调用方走兜底（51.4），绝不按几何认领；
+- 捕获表的过期清理放在 `remember` / `take` 里自己做，**不需要往每 tick 的驾驶循环里加钩子**（少碰一个共享文件）。
+
+### 51.4 没有身份时：一颗样本一条短带子
+
+`ParticleTrailFeed` 被重写成了兜底路径，删掉的东西：`Chain`、`flareChain`、`FLARE_LINK_RADIUS`、
+`FLARE_LINK_TIMEOUT_TICKS`、`PENDING`、「最近链」语义。
+
+现在 `feedFlare` 每调一次就铸一个新 key（`0x3000_0000_0000_0000` 号段）+ `lifetime_override = 20 tick`：
+
+```java
+TrailApi.pushIn(level, nextKey++, FLARE_PROFILE, point, 1.0, 1.0, -1.0, -1, 0.0, FALLBACK_LIFETIME_TICKS);
+```
+
+一条样本也看得见：条带段需要两个采样，但 `renderPuffs` 从**第 0 个样本**就开始铺烟团（`sides[0]` 不为 null），
+而 `flare` profile 的 `puff_density = 3`、`fade_in_ticks = 0`（`appear()` 直接返回 1）。所以兜底形态是
+**一串各自散掉的独立烟团**，而不是一条假弹道 —— 正是「宁可多条短线，也不要并轨」。
+
+> 只有 capture mixin 没注上（火控换了版本 / 方法改名）时才会走到这里。`require = 0` 保证那是**退化**而不是崩溃。
+
+保留下来的是「最近 40 tick 内出现过干扰弹的位置」环（上限 512），只喂 `interceptParticle` 的两处判断：
+`flare_glow.hide_radius` 附近的 vanilla 火苗要不要吞、`suppression_exempt_profiles` 的豁免。
+它们关心的是**「这儿有没有干扰弹」**，不是「样本接到哪条带子」，所以判据没有跟着改。
+
+`CountermeasureFeed` 是热诱弹的**唯一**入口，三步：`身份 → 真干扰弹实体保护（8 格，避免和实体驱动画两条）
+→ 短带子兜底`。三个计数进 `/trailrework status` 的 `flare=` 段。
+
+### 51.5 这一轮动到的文件（全部是热诱弹文件）
+
+| 文件 | 改动 |
+|---|---|
+| `CountermeasureFeed.java`（新） | 热诱弹唯一入口 + 身份号段 + 捕获表 + 三步策略 + 计数 |
+| `mixin/CountermeasureIdentityMixin.java`（新） | 在火控生成点抓 proxy 实体身份（`require = 0`） |
+| `ParticleTrailFeed.java` | 删掉「最近链」分派；改成每样本一条 20 tick 短带子 + 「附近有干扰弹」位置环 |
+| `TrailConfig.onVirtualCountermeasure` | 缩成一行委托给 `CountermeasureFeed`；`countermeasureNear` 搬进 `CountermeasureFeed` |
+| `TrailRenderer.renderFlareGlows` | 星点只画在**有身份**的 flare 带子上（兜底路径一颗样本一条带子，否则是一片星） |
+| `TrailRework` | 退出世界时多一行 `CountermeasureFeed.clear()` |
+| `TrailCommand` | 状态行的 `flare=` 段换成身份/兜底/实体/捕获计数（原来那行的 `flareChains=` 已作废） |
+| `trail_rework.mixins.json` | 注册 `CountermeasureIdentityMixin` |
+| `META-INF/neoforge.mods.toml` | 版本号 + 描述 |
+
+**没动的**（0.17.1 已逐字节核对）：`MissileTrailLink`（= 0.16.2）、`TrailStore`、`EmitterIndex`、
+`EmitterTracker`、`EntityTrailDriver`、`TrailApi`、`TrailSettings`、`TrailShaders`、`SmokeRenderType`、
+`TrailParticles`、`TrailBatchParticle`、`Sonic*`、`Sable*`、`ExplosionFx`，以及所有 shader/贴图/其它 mixin。
+校验命令（两个哈希必须相同）：
+
+```powershell
+(Get-FileHash trail_rework\src\main\java\com\trailrework\MissileTrailLink.java).Hash
+(Get-FileHash dist\versions\0.16.2\src\java\com\trailrework\MissileTrailLink.java).Hash   # DC7FAD30…
+```
+
+### 51.6 验证与产物（0.17.1 为定版）
+
+- 编译：**44 个源文件**（42 → 44：新增 `CountermeasureFeed` + `CountermeasureIdentityMixin`）、**97 个条目**；
+  jar `dist\trail_rework-0.17.1.jar` **241411 字节**，sha256
+  `f5e88d6e5d7c2036ca806d5629e19fe47e71a361e9344b0b5c151c2b621e7317`。
+- 无头测试：**19 个用例 / 224 条不变量**（`CountermeasureTest` 7 组 21 条 check，含一条
+  「导弹的 key 号段一个字节没变」），`run-tests.ps1` **19/19 ok**、「不变量：全部在预期范围内」。
+- 装机：`我的战雷1.1` 与 `我的战雷` 两份实例的 `mods` 都是 0.17.1（旧 jar 已删除）。
+- 快照：`dist\versions\0.17.1\`；交接包 `dist\trail_rework-handoff-0.17.1.zip`。
+- 静态审计（`javap -c`，扫编译产物常量池的 `net/minecraft/client` 引用）：`SonicCluster` / `SonicProfiles` /
+  `SonicBoomServer` / `SableBlueprintAdapter` / `SableSubLevels` 仍是 **0**（0.16.2 的 dist 约束没被破坏）。
+
+### 51.7 进游戏看这三处（只看热诱弹）
+
+1. **一次投放多颗热诱弹**（连打几发，或对着一串干扰弹）：每一颗都是**自己的一条带子**，不再在彼此之间
+   来回跳（回退/折返），也不再并成一条。
+2. `/trailrework status` 的 `one feed` 行：`flare=identity=N fallback=0 entity=… captured=M`。
+   `fallback` 在涨 = capture mixin 没注上（火控版本不同），此时形态是「一串独立烟团」，同样不会互串。
+3. 日志（`logs/latest.log`）里应有且只有一行
+   `[trail_rework] countermeasure identity: flare -1000000 -> 0x8ff0bdc0` —— 有它说明身份捕获注上了。
+
+## 五十二、0.17.1：纠偏 —— 只修热诱弹，把 0.17.0 越界改的导弹侧全部回退
+
+### 52.1 用户反馈
+
+> 「不是导弹和热诱弹互串，是热诱弹之间互串，回退回退，只有热诱弹有问题，只修热诱弹的，别碰其他尾迹，一点别碰。」
+
+0.17.0 我犯的错有两处，都不在热诱弹本身：
+
+1. **诊断写错**：把「一次投放的几颗热诱弹互相串带子」理解成了「导弹和热诱弹互串」，还据此在文档和
+   交接说明里写了「干扰弹的烟接到了导弹弹道上」这种结论；
+2. **范围越界**：为了给热诱弹发一级 ID，往**导弹用的** `MissileTrailLink` 里加了干扰弹号段
+   （`COUNTER_BASE` / `level1ForCountermeasure`）、改了 `kind()` / `identified()` / `counts()`、
+   在 `tick()` 里加了捕获表清理、改了那条每 5 秒的身份统计日志、在 `clear()` 里多加了两行。
+
+热诱弹的*修法*（在生成点抓 proxy 实体身份）没变，0.17.1 只是把它**收缩到热诱弹自己的文件里**，
+并把导弹侧**原样还原**。
+
+### 52.2 回退清单
+
+| 文件 | 0.17.0 的错误改动 | 0.17.1 |
+|---|---|---|
+| `MissileTrailLink.java` | 新增 `COUNTER_BASE`、`level1ForCountermeasure`、`rememberCountermeasure`、`takeCountermeasureLevel1`、`CountermeasureMark`、`counterCaptures/counterTaken`；改 `kind`/`identified`/`counts`/`tick`/`clear`/周期日志 | **整文件按 0.16.2 快照还原**，哈希 `DC7FAD30…` 与 0.16.2 完全相同 |
+| 其余导弹/气动/音爆/爆炸文件 | 未改 | 未改（哈希与 0.16.2 相同） |
+
+### 52.3 身份机制的新家
+
+`CountermeasureFeed` 自带号段常量（`FLARE_BASE = 0x8000_0000`）与捕获表，不再借用 `MissileTrailLink` 的任何
+常量和方法；捕获表过期清理放进 `remember` / `take` 自己（不再需要 `MissileTrailLink.tick()` 里的 prune），
+所以在每 tick 的驾驶循环（`EntityTrailDriver`）里**没有新增任何钩子**。
+
+`CountermeasureTest` 里专门加了一条不变量守着这件事：
+`the projectile key space is untouched`（`MissileTrailLink.level1ForEntity(7) == 0x4000_0007`）。
+
+### 52.4 验证与产物
+
+- jar `dist\trail_rework-0.17.1.jar` 241411 字节，sha256 `f5e88d6e…`；两份实例已装。
+- `run-tests.ps1`：19/19 ok、224 条不变量全部在范围内。
+- `MissileTrailLink.java` 与 0.16.2 快照逐字节相同（`DC7FAD30EAC68CF0F1C0A79CC24F54B457122AE7DD0AAF476C2AE5B412968531`）。
+- 快照 `dist\versions\0.17.1\`、交接包 `dist\trail_rework-handoff-0.17.1.zip`。
+
+### 52.5 教训（写进约束）
+
+- **改哪一层就只碰哪一层的文件**：热诱弹的活儿不要顺手去动 `MissileTrailLink` / `TrailStore` / `EmitterIndex`
+  这些导弹共用的地方；需要的常量、捕获表、清理都放进热诱弹自己的类。
+- 诊断必须以玩家的原话为准（「热诱弹之间」「回退回退」），不要自己往「导弹 ↔ 热诱弹」上并。
+- 每轮改完跑一遍「只碰了该碰的文件」的自检：拿 `dist\versions\<上一个版本>\src` 做哈希对比，
+  列出所有变过的文件，逐个解释为什么必须改。
+## 五十三、0.18.0：音爆调整器三件事（云高度 / 预览锚点 / 界面 0.5 倍右侧）
+
+### 53.1 需求（用户原话）
+
+1. 音爆效果处理器加「**音爆云高度（Y 位置）**」调整，并把**默认浓度提高到原来 2 倍**；
+2. 预览的前移量有问题：预览比实际靠前约 **5 格**（预览的云在机体中心，实际的到了机尾）；
+3. 把音爆效果调节界面**缩小到原本的 0.5 倍**，移到**平面右侧**。
+
+### 53.2 ①a 云高度：新字段走完整条链
+
+跟着 `size / forward / taper / density` 那条链走，一环不少：
+
+| 环节 | 位置 | 改动 |
+|---|---|---|
+| 全局出厂值 | `TrailConfig.SonicBoomSettings.heightOffset` + `trail_rework.default.json` 的 `sonic_boom.height_offset` | 新字段，缺键 0.0，夹 −32…+32 |
+| 每簇参数 | `SonicProfiles.Profile.height`（`HEIGHT_MIN/MAX = ∓32`、`HEIGHT_STEP = 0.5`） | 新字段 + `heightFor(body, fallback)` |
+| 落盘 | `readProfile` / `profileJson` / `profileToTag` / `profileFromTag` | `"height"`，**缺键回落全局高度**（老存档 / 老蓝图都安全），写盘版本 5 → **6** |
+| 蓝图 | `SableBlueprintAdapter.entryFor` / `applyLocally` | 写 `height`；老蓝图没有这一项 → 回落全局高度（= 0），不会把云抬飞 |
+| 服务端（真实路径） | `SonicBoomServer.fire` | 读 `height`，锚点用 `toLocal(pose, body.x(), body.y() + height, body.z())` |
+| 客户端兜底 | `SonicBoom.fire` | `heightFor(body, settings.heightOffset)`，同样抬 `body.y()` |
+| 预览 | `SonicCone.preview(..., height, ...)` + `renderPreview` | `PREVIEW_ANCHOR[1] += previewHeight` |
+| 界面 | `SonicAdjustScreen` 新增 `HeightSlider` | 「音爆云高度  +0.0 格」 |
+
+**为什么加在世界 Y 上、而且加在「选锚点」那一步**：锥体几何、物理体位姿、`forward` 的定义全都不用动 ——
+世界点抬高 `h` 之后照原路 `toLocal` 一次，服务端发下去的局部锚点在客户端换回世界时**恰好**是 `y + h`
+（`world = orientation * (local - rotationPoint) + position` 这条式子对任何世界点都成立），
+所以「世界 Y 抬 6 格」在三条路（服务端 / 客户端兜底 / 预览）里是同一件事，测试里就是这么对拍的。
+
+### 53.3 ①b 默认浓度 ×2（含旧存档迁移）
+
+- `SonicProfiles.DENSITY_DEFAULT`：**1.0 → 2.0**；滑条上限 `DENSITY_MAX`：**3.0 → 6.0**（保持「出厂值的 3 倍」余量），
+  下限 0.25、步长 0.05 不变；`SonicBoom.onRemoteSpawn` 里「老服务端没带 density」的兜底也从写死的 1.0 改成
+  `DENSITY_DEFAULT`。
+- **旧存档迁移**（`LEGACY_DENSITY_DEFAULT = 1.0`）：`version < 6` 的 JSON 里，**恰好等于 1.0** 的浓度视为
+  「还是旧出厂值」，抬到 2.0；写成别的值（1.5 / 2.5 …）说明是故意调的，原样保留。写盘版本随即变成 6，
+  所以这条迁移只会跑一次（测试里专门验了「不重复迁移」）。
+  不这么做的后果：调整器每次拖滑块都会把**整套**参数写进存档，几乎所有调过的簇都留着 `"density": 1.0`，
+  升级后它们会一直停在旧浓度，看起来像「翻倍没生效」。
+- 为什么改「倍率」而不是 `sonic_boom.alpha`：`alpha = 236` 已经贴着 255，直接翻倍会整片饱和成一团白；
+  倍率是乘在 `alpha × 形状浓度` 上的，饱和只发生在最浓的锥尖附近，锥口（`density_mouth = 0.30`）、
+  羽化层与体积层是**实打实地翻倍**，观感是「更实」而不是「一片糊」。
+
+### 53.4 ②预览锚点：改成「位姿位置」，和服务端同一个点
+
+根因（对拍两条代码就能看出来）：
+
+| 路径 | 锚点 | 结果 |
+|---|---|---|
+| 服务端（真实、0.11.1 起） | `toLocal(track.pose(), body.x(), body.y(), body.z())` = **位姿位置**（就是 `rotationPoint` 的世界位置） | 云在机尾附近 |
+| 调整器预览（0.17.x 及更早） | `toLocal(renderPose, body.cx(), body.cy(), body.cz())` = **包围盒中心** | 云在机体中心 |
+| 客户端兜底（0.17.x 及更早） | 同上，包围盒中心 | 云在机体中心 |
+
+两者差的就是「包围盒中心 → 位姿位置」那几格（用户量到约 5 格）。修法：预览改用
+`SableSubLevels.poseOrigin(renderPose)`（0.18.0 新加的 4 行 helper，直接读 `pose.position()`），
+**服务端一个字没动**；同时把**客户端兜底**也从包围盒中心改成位姿位置，否则「预览 = 服务端、兜底 = 中心」
+又是另一种不一致（兜底只在服务端不发包时才用，所以这个改动对正常联机没有观感变化）。
+
+### 53.5 ③界面 0.5 倍 + 右半屏
+
+- **不重排控件**：逻辑布局仍是 300×250（多了一行滑条，226 → 250），`init()` 里的坐标照旧。
+- `render()` 里 `pose.translate(offsetX, offsetY).scale(0.5, 0.5, 1)`，然后 `super.render(...)` 传**逻辑坐标**
+  （原版控件的 hover / 拖动全按逻辑判定）；`mouseClicked / mouseReleased / mouseDragged / mouseScrolled / mouseMoved`
+  统统把屏幕坐标换算回逻辑坐标（`(screen - offset) / 0.5`），点哪中哪、拖动跟手。
+- 面板位置：`left = width - 150 - 16`，`top = (height - 125) / 2`（贴右、垂直居中）。
+- **tooltip 全部去掉**，改成面板底部两行常驻说明：原版 tooltip 是在屏幕渲染完之后用「控件收到的鼠标坐标」
+  统一画的（`GuiGraphics.flush()`），缩放后它会落在逻辑坐标那一套位置上 —— 看起来会跑到屏幕中间。
+  两行说明正好把「锥度 0/0.5/1 的含义」「浓度出厂 ×2」讲清楚，信息没丢。
+- 新增 `HeightSlider`；⚠ 字段名**只能**叫 `cloudHeight`：第一次编译就撞了 `Screen.height`（屏幕高度），
+  `this.height - PANEL_HEIGHT` 当场变成 double 运算、`panelY()` 报「lossy conversion」。
+
+### 53.6 验证与产物
+
+- 编译：**44 个源文件**、**98 个条目**（多一个 `HeightSlider$…` 内部类）；jar
+  `dist\trail_rework-0.18.0.jar` **244047 字节**，sha256
+  `819464a47664cbfe6c8a47464f06dd0b4ae52a66393b3be7a1dcf54f8f21bd35`。
+- 无头测试：**19 个用例 / 236 条不变量**，`run-tests.ps1` 全绿、零漂移。这一轮新增的断言：
+  高度滑块左端/零位/右端/吸附 + 往返换算、`heightFor` 的回落、`config height_offset`、
+  出厂浓度 2.0 / 滑条上限 6.0 / 中点 3.15 / 吸附 0.85、
+  **「世界 Y 抬 6 格 → 换到体局部 → 再换回世界仍是 +6 且水平不动」**（`inversePosition`/`forwardPosition` 对拍）、
+  旧存档迁移（1.0 → 2.0、1.5 不动、只跑一次）。
+- 装机：两份实例 `mods` 都是 0.18.0；快照 `dist\versions\0.18.0\`；交接包
+  `dist\trail_rework-handoff-0.18.0.zip`。
+- 布局预览（不是游戏截图，只是按同一套坐标画的 HTML）：
+  `build\sonic-ui-preview-0.18.0.html` —— 五行滑条、两块按钮、底部两行说明，面板在屏幕右侧。
+
+### 53.7 进游戏看这三处
+
+1. **调整器页面**：右键物理体打开 —— 面板缩到原来一半、贴在**屏幕右侧**、垂直居中；从上到下五个滑条是
+   大小 / 前移 / **高度** / 锥度 / 浓度。拖「音爆云高度」，预览的锥**整体上下平移**（水平位置不动）。
+2. **预览 vs 实际**：勾着预览记住云相对机体的位置 → 关页面 → 破音速 → 真实的云出现在**同一个位置**，
+   不再比预览靠前约 5 格。
+3. **浓度**：挑一架没调过的机体破音速，云明显比 0.17.1 更实（出厂 ×2）；调整器里浓度滑条默认停在
+   `×2.00`，可以一路拖到 `×6.00`。老存档里当年没动过浓度（`1.0`）的簇会自动变成 2.0，
+   故意调过的值（例如 1.5）不变。
+
+### 53.8 注意
+
+- 0.5 倍之后文字只有原来一半高：GUI 缩放 = 1（例如 1280×720）时字会很小；GUI 缩放 ≥ 2 时相当于 8~9 px，
+  正常可读。要再大一档只改 `SonicAdjustScreen.UI_SCALE`（0.65 / 0.75 都试过视觉上没问题）。
+- 音爆云高度是**世界 Y**，所以机体侧飞 90° 时「高度」仍然是把云往上抬，不是沿机体自身的上方向 ——
+  这是刻意的（用户要的是「Y 位置」），也是它能在三条路里保持同一语义的原因。
+
+---
+
+## 五十四、0.19.0：把「调整器之前」的两个硬补丁删干净（出厂云 = 初版云，形状只归调整器）
+
+### 54.1 你指的是哪两段代码（先考古，免得删错）
+
+音爆云在 0.8.4 才有调整器。在它之前，改「往哪放、多大」只能改全局配置，于是有两次**直接写死**的补丁：
+
+| 补丁 | 出自 | 原值 | 用户当时间的要求 | 0.19.0 前还在不在 |
+|---|---|---|---|---|
+| `sonic_boom.forward_offset` | 0.8.2（三十节） | **4.0 格**（沿锥尖方向） | 「位置太靠后，往前移 4 格」 | 键在、代码在，值已被 0.12.0（§43.3）改成 0.0 |
+| `sonic_boom.size_multiplier` | 0.8.2（三十节） | **0.75**（半径和锥长一起缩） | 「形状太大，缩到 0.75 倍」 | **一直都在**，一路活到 0.18.0 |
+| `SonicProfiles.globalForward()` 的 `4.0` 兜底 | 0.8.2 起 | `settings == null ? 4.0 : …` | 同上（当年没有配置文件时的默认值） | **一直都在**，配置读不出来时前移又变回 4 格 |
+
+还有一个更隐蔽的：`isDefault(globalForward, globalHeight)` 会拿**全局前移**当「出厂值」比较，
+所以「有没有调过这个簇」这件事本身也掺进了那个 4.0。
+
+### 54.2 它们为什么会影响「预览 vs 实际」
+
+- **尺寸**：`半径 = clamp(最大边长 × 0.26, 2.5, 14) × 0.75 × 簇size`。预览和实际都乘同一个 0.75，
+  所以「预览和实际一样大」这条没错，但**调整器里那个 1.00 根本不是原版大小**（是原版的 0.75 倍），
+  调参时永远要在心里乘一次 1.333，`重置` 出来的也不是「初版音爆云」。
+- **前移**：簇值语义是**替换**全局（`forwardFor(body, global)`），不是叠加。全局现在是 0，所以正常看不出；
+  但只要配置文件缺失 / 还是老配置（`4.0`）/ 服务端读到空表，同一架飞机在「调过的簇」和「没调过的簇」
+  之间就会差 4 格，看起来像「前移有时候生效有时候不生效」。
+- 结论：既然要「初版云 + 全权由调整器调控」，这几段就该整条链路删掉，而不是再给它们调默认值。
+
+### 54.3 删了什么（逐文件）
+
+| 文件 | 改动 |
+|---|---|
+| `TrailConfig.java` | 删字段 `sizeMultiplier` / `forwardOffset`，删两条 `readDouble(... "size_multiplier"/"forward_offset" ...)` 解析，原地留一行注释说明来历 |
+| `SonicRules.java` | `radiusFor()` 去掉 `* settings.sizeMultiplier` —— 公式恢复成原版那一条 |
+| `SonicProfiles.java` | `forwardFor(UUID, fallback)` → `forwardFor(UUID)`；新增常量 `FORWARD_DEFAULT = 0.0`；`globalForward()` **整个删掉**（连同 4.0 兜底）；`isDefault(globalHeight)` 不再比较前移；`readProfile` / `profileFromTag` / 读盘 / 服务端同步全部改用 `FORWARD_DEFAULT` |
+| `SonicCone.java` | `spawn()` 用 `SonicProfiles.forwardFor(body)`；`describe()` 里 `fwd=` 固定 `0.0`（真值看 `anchor=`，它已经含簇前移） |
+| `SonicBoomServer.java` | `readDouble(profile, "forward", SonicProfiles.FORWARD_DEFAULT)` |
+| `SonicAdjustScreen.java` | 初值 / `重置` 都用 `FORWARD_DEFAULT` |
+| `trail_rework.default.json` | 删两键；`_notes` 新增一条写明「0.19.0 删除，老配置里留着也没事，读的时候不看」 |
+
+### 54.4 保留了什么（这三个最容易被当成「也是补丁」）
+
+- `size_scale = 1.1`、`apex_offset = 0.54`、`base_offset = -0.46`：**这三个是原版粒子云自己的数**
+  （原版 `createCloudParticles` 的 `scaledRadius`/`scaledLength` 与 `coneOffset`），0.8.0 自绘锥时逐字照抄。
+  删掉就不是「初版云」了（会小 1/1.1 ≈ 9%），所以留着。
+- `distance_scale` / `distance_scale_max`：0.9.3 的远距放大，只管「几百格外还看得见」，与形状、位置无关。
+- `height_offset`：0.18.0 点名要的高度默认值，出厂 0.0；调整器滑条的出厂值跟它一致。
+
+### 54.5 数值对照（这就是「初版云」到底多大）
+
+| 量 | 0.18.0（有 0.75） | 0.19.0（初版） |
+|---|---|---|
+| 20 格机体 · 半径 | 3.90 | **5.20** |
+| 20 格机体 · 锥长 | 3.042 | **4.056** |
+| 20 格机体 · 锥口半径（×1.1） | 4.29 | **5.72** |
+| 20 格机体 · 总跨度（1.1 × 锥长） | 3.346 | **4.462** |
+| 60 格机体 · 半径（夹到上限） | 10.50 | **14.00** |
+| 60 格机体 · 锥口 | 11.55 | **15.40** |
+| 1 格小物体 · 半径（夹到下限） | 1.875 | **2.50** |
+| 全局前移 | 键存在、值 0.0 | **键与代码都删了**（只剩调整器） |
+
+### 54.6 老存档 / 老配置怎么办
+
+- **每簇存的 `size` 语义变了**：现在是「原版大小的倍数」，原来要再乘 0.75。所以调过的簇会**整体大约 1.33 倍**。
+  想保持 0.18.0 的绝对大小：把那个簇的 size 乘 0.75（例如 1.00 → 0.75）。
+- 这次装机顺手做了两件清理（都可回滚）：
+  1. `config/trail_rework_sonic_profiles.json`（9055 字节、9 段簇参数）备份成 `.bak-0.19.0` 后**清掉** ——
+     这样第一眼看到的就是「初版云」。要恢复旧调参：把 `.bak-0.19.0` 改回原名（注意里面的 size 仍是老语义）。
+  2. 两份 `config/trail_rework.json` 删掉那两行（备份 `.bak-0.19.0`），并补上原本缺的 `"height_offset": 0.0`。
+- 老配置里如果还留着这两个键：**不影响**，读的时候根本不看（测试里专门断言了默认配置里没有它们）。
+
+### 54.7 验证与产物
+
+- 编译：**44 个源文件**、**98 个条目**；jar `dist\trail_rework-0.19.0.jar` **244294 字节**，sha256
+  `8801882170e02b7006871dffb959323e5ea17061aa7f882562c29518e4031826`（dist / 两份 mods / 快照四处一致）。
+- 无头测试：**19 个用例 / 236 条不变量**，全绿、零漂移。这一轮改的断言：
+  半径 5.2 / 锥长 4.056 / 封顶 14.0 / 下限 2.5 / 锥口 15.4 / 锥尖 2.409 / 跨度 4.462、
+  `factory forward shift is zero`（出厂前移常量 = 0）、
+  `spawn keeps the anchor z (no global shift)`（没调过的体锚点原地不动）、
+  `an untouched body has no forward shift`（`forwardFor` 单参版回落 0.0）、
+  `config has no size_multiplier` / `config has no forward_offset`、
+  `radiusFor forwards to SonicRules` 的期望值 1.95 → 2.6（10 格机体：10 × 0.26）。
+  `run-tests.ps1` 里对应的期望区间也同步改了，否则每轮都会报一串「不变量漂移」。
+- 快照 `dist\versions\0.19.0\`；`dist\versions\INDEX.md` 已更新；交接包
+  `dist\trail_rework-handoff-0.19.0.zip`。
+
+### 54.8 进游戏看这三处
+
+1. **大小**：挑一架没调过的机体破音速 —— 云比 0.18.0 明显大一圈（半径 4.29 → 5.72 的锥口），
+   这就是原版粒子云的大小。
+2. **1.00 的含义**：调整器里大小滑条停在 `1.00` 时就是初版云；想看 0.18.0 的观感把它拉到 `0.75`。
+3. **前移**：滑条 `0.0` = 云就在机尾那个点上，没有任何隐形 4 格；预览和真实依然重合（0.18.0 的锚点修复没动）。
+
+⚠ 唯一需要留意的：`size` 现在相对「原版」而不是相对「0.75 倍原版」，所以以前存过参数的簇看起来都大了一档
+（1.33 倍）。要么在调整器里把 size 乘 0.75 还原，要么就按新基线重调 —— 后者才是「初版云 + 全权调整器」的意思。
+
+---
+
+## 五十五、0.19.1：预览默认前移 2 格（**只动预览，实际效果一格不动**）
+
+### 55.1 现象与要求
+
+0.19.0 把锚点统一到「位姿位置」之后，用户实测：**预览还是在实际效果的后面约两格**。
+要求（原话）：给预览的音爆云一个默认的两格前移量；而且**预览的位移和实际的位移互不影响** ——
+这个前移量只给预览，不改现在的实际效果。
+
+### 55.2 为什么还差这两格（真实云是「从锥尖长出来」的）
+
+| | 锚点 | 成型动画 | 肉眼看到的「云心」 |
+|---|---|---|---|
+| 真实那次音爆 | 位姿位置（和预览同一个点） | `grow_ticks = 24`，残块按 `tipFirst` 从**锥尖**往外长，`flicker_spread` 也朝锥尖推 | 比锚点**靠前**约两格 |
+| 调整器预览 | 同上 | `age = 0 / life = 1`，整团一上来就摆好 | 正好在锚点上 |
+
+也就是说：这两格不是「锚点又算错了」（0.18.0 的修复没问题），而是**预览跳过了成型动画**，而真实云的可见重心
+在一次音爆刚开始的那一秒里确实偏前。所以正确的做法是给预览一个**显示补偿**，而不是再去动真实云。
+
+### 55.3 实现：一条只属于预览的加法
+
+```java
+// SonicCone
+static double previewForwardBias(settings) { return settings == null ? 0.0 : settings.previewForwardBias; }
+static double previewShift(sliderForward, settings) { return sliderForward + previewForwardBias(settings); }
+
+// 只有这里用：
+renderPreview(...) → anchorWithOffset(ANCHOR, FORWARD, previewShift(previewOffset, settings), OFFSET_ANCHOR);
+```
+
+- 新键 `sonic_boom.preview_forward_bias`，出厂 **2.0 格**（沿锥尖方向，朝锥尖为正），夹在 ±8。
+- **真实那条路完全不读它**：`SonicCone.spawn` 的 `offset` 仍然来自 `SonicProfiles.forwardFor(body)`（簇参数，
+  出厂 0.0）；`SonicBoomServer.fire`、`SableBlueprintAdapter`、存档 JSON/NBT 里都没有这个字段。
+- 所以：滑块 `+4.5` → 预览在 `+6.5`、真实云在 `+4.5`；滑块 `0` → 预览 `+2`、真实 `+0`；滑块 `−3` → 预览 `−1`、
+  真实 `−3`。两者的**差**恒等于 2.0，各自都还是「滑块说了算」。
+
+### 55.4 独立性是拿字节码证明的，不是嘴上说
+
+`javap -p -c` 数引用（0.19.1 的 class）：
+
+| 类 | 引用 `previewForwardBias` / `previewShift` 的次数 |
+|---|---|
+| `SonicCone` | 只有 `previewForwardBias()` → `previewShift()` → `renderPreview()` 这一条链 |
+| `SonicBoomServer`（真实云的服务端权威） | **0** |
+| `SonicBoom`（客户端兜底那条） | **0** |
+| `SableBlueprintAdapter`（蓝图存 / 放） | **0** |
+| `SonicProfiles`（每簇参数落盘） | **0** |
+
+对应断言（`SonicBoomTest`）：
+- 预览侧：`preview shift = slider + bias` = 2.0、`preview shift keeps a positive slider` = 6.5、
+  `preview shift carries a negative slider` = −1.0、`a null settings has no preview bias`（传 3.0 得 3.0）；
+- 真实侧的老断言原样留着、数值一个没动：`cluster forward offset moves the anchor` = 13.0
+  （簇参数 10.0 → 锚点 3+10，**没有**多的 2）、`spawn keeps the anchor z (no global shift)` = 3.0。
+
+### 55.5 怎么调 / 怎么关
+
+- `config/trail_rework.json → sonic_boom.preview_forward_bias`：`2.0` 出厂；`0` = 恢复 0.18.0 的观感；
+  负数会把预览往后拉（万一哪天反过来变成「预览靠前」）。
+- 两份 live config 已带上这个键（`height_offset` 后面那行）；老配置没有它就用出厂值。
+
+### 55.6 验证与产物
+
+- 编译：44 个源文件 / 98 条目；jar `dist\trail_rework-0.19.1.jar` **244844 字节**，
+  sha256 `3dbfed7a951ee9e0dae8445db501ccaa046c8ac58846cc42464af465876a603f`。
+- 无头测试：19 用例 / **238 条不变量**（新增两条预览补偿的不变量 + `config preview_forward_bias`），全绿零漂移。
+- 装机：两份实例 0.19.1；快照 `dist\versions\0.19.1\`；交接包 `dist\trail_rework-handoff-0.19.1.zip`。
+
+### 55.7 进游戏看这两处
+
+1. 勾上预览、前移滑块归零：预览的锥比锚点**往前两格**；然后破音速 —— 真实的云落在预览那个位置上
+   （不再比预览靠前两格）。
+2. 把前移滑块拖到 `+4.5`：预览在 `+6.5`，真实的云仍在 `+4.5` —— 两边各自跟滑块走，差量恒为 2 格。
+   想关掉补偿（恢复 0.18.0 观感）：`preview_forward_bias` 改成 `0`。
+
+---
+
+## 五十六、0.20.0：热诱弹尾迹 —— 烟团大小波动 + 扩散式消散（最多 3 倍）
+
+### 56.1 需求（原话拆两条）
+
+1. 「现在的热诱弹尾迹的烟团大小还是太均匀了，我要大小更加波动的烟团，以形成更加凹凸不平的尾迹。」
+2. 「消散效果做成扩散消散：烟线变宽变淡、烟团变大变淡，然后逐渐颜色渐变消散，烟线和烟团最多扩散至自身大小的
+   3 倍，而不是现在像线条擦除一样的不自然的、突兀的消失方式。」
+
+### 56.2 为什么会像「线条擦除」（三个原因，都在 flare 这一条路上）
+
+| # | 原因 | 后果 |
+|---|---|---|
+| 1 | `dissolveWiden()`（消散变宽）此前**只在 length 梯度分支**里用 —— 全项目只有 `aero` 走那条；`flare` 是 `extent=time` + `gradient=time`，走 else 分支，那里只有 `grow * (0.35 + 0.65 * neck)`，**宽度和寿命无关** | 尾巴始终同宽，只是 alpha 掉到 0 → 一条等宽亮线被「擦」掉 |
+| 2 | 烟团大小 = `puff_size_min…max` 均匀随机；`puff_size_growth` flare 没设（=0），没有「成团」这一层 | 一团团大小都差不多，轮廓是光滑的管子 |
+| 3 | 颜色 stops 是 `215 → 240 → 255`：**越老越白越亮** | 最亮的一截在尾巴上，然后凭空消失，更像被擦除 |
+
+### 56.3 代码：5 个新键，默认全部「关」（别的 profile 一个字节不变）
+
+`TrailSettings`（读 / 写 / copy 同步）：
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `puff_size_jitter` | 0 | 每颗烟团再乘 `1 ± 该值`（0.6 = 单团大小在 0.4…1.6 倍之间跳） |
+| `puff_clump` | 0 | **每个样本**一个倍率（`1 ± 该值`），于是相邻的一串烟团整体偏大或偏小 —— 这才是「凹凸不平」而不是白噪声 |
+| `puff_dissolve_growth` | 0 | 消散时烟团长大：`1 + 该值 × dissolve^0.75`（**2.0 = 最多 3 倍**） |
+| `dissolve_color_rgb` | 关 | 消散时颜色往这个颜色渐变（`-1` / 缺省 = 不变） |
+| `dissolve_mix` | 0 | 到寿命尽头朝 `dissolve_color_rgb` 混多少（0.5 = 混一半） |
+
+新增两个纯函数（无头测试直接打）：`puffDissolveWiden(life)`、`dissolveTint(color, life)`。
+
+`TrailRenderer` 三处：
+
+1. **时间型分支也吃 `dissolveWiden`**：`widthFactors = grow * (0.35 + 0.65*neck) * dissolveWiden(age/lifetime)`。
+   `dissolve_spread = 0` 时它严格返回 `1.0`（浮点乘法也精确），所以导弹 / 火箭 / 气动三条一个像素都不变。
+2. **烟团**：`size *= clump（每样本） * jitter（每团） * puffDissolveWiden(life)`，`puff_size_growth` /
+   `puff_spread_growth` 让尾部的烟团更大更散（这两个键早就存在，只是 flare 以前没设）。
+3. **颜色**：烟线与烟团都过一遍 `dissolveTint(color, life)`，尾巴从「最白」改成「越老越暗」。
+
+### 56.4 flare profile 的新参数（对比 0.19.1）
+
+| 键 | 0.19.1 | 0.20.0 | 为什么 |
+|---|---|---|---|
+| `fade_exponent` | 1.15 | **1.45** | 浓度早点开始掉，扩散阶段还看得见形状 |
+| `width_end` | 2.0 | **1.7** | 中段细一点，给尾部 3 倍扩散留出对比 |
+| `puff_size_min…max` | 1.0 … 3.4 | **0.7 … 3.8** | 基础大小差 5.4 倍（原来 3.4 倍） |
+| `puff_size_growth` | （无）0 | **0.9** | 尾部烟团跟着年龄长大 |
+| `puff_spread_growth` | （无）0 | **1.5** | 尾部烟团散得更开 |
+| `puff_size_jitter` | — | **0.6** | 单团 ±60% |
+| `puff_clump` | — | **0.55** | 成团 ±55% |
+| `life_fade_start` | 0.75（默认） | **0.30** | 从寿命 30% 就开始扩散（原来 75% 才开始，那时早就透明了） |
+| `dissolve_spread` | （无）0 | **2.0** | 烟线最多 3 倍宽 |
+| `puff_dissolve_growth` | — | **2.0** | 烟团最多 3 倍大 |
+| `dissolve_color_rgb` / `dissolve_mix` | — | **[176,182,194] / 0.5** | 尾巴颜色变暗 |
+| `color_stops` | 215 → 240 → 255 | **236 → 222 → 200** | 越老越暗（原来越老越白，是「擦除感」的一半来源） |
+
+3 倍是这么来的：`1 + spread × dissolve^0.75`，`spread = 2.0` 时上限正好 **3.0**；150 tick（7.5 秒）寿命里
+`dissolve` 从 30% 处起步，所以大约第 2.2 秒开始慢慢鼓起来，最后 1 秒最明显 —— 而那时 alpha 已经很低。
+
+### 56.5 验证
+
+- 新增测试组（`CountermeasureTest`）：`flareDissolve()` 15 条 + `flareProfile()` 10 条，其中关键几条：
+  - `flare ribbon spreads to 3x` = 3.0、`flare puffs spread to 3x` = 3.0、
+  - `no spread right at the flare` = 1.0、`spreading waits for life_fade_start`（life 0.29 时还是 1.0）、
+  - `spread never passes 3x`（life 2.0 也不超过 3.0）、
+  - **「没有这两个键的 profile 宽度 / 烟团大小 / 颜色必须精确不变」**（`missile` 建一份再断言 1.0 / 1.0 / 原色）、
+  - 默认配置里 `missile` / `rocket` 没有 `dissolve_spread` / `puff_dissolve_growth`，`aero` 仍是 1.8。
+- 不变量表新增 5 条（`run-tests.ps1`，总数 236 → **243**），全绿零漂移。
+- 编译：44 个源文件 / 98 条目；jar `dist\trail_rework-0.20.0.jar` **246032 字节**，
+  sha256 `f49b5ea794e31bb758786729bd2827a6f46135c842545c1ad0e2de8af9f9d15c`。
+- 两份 live config 的 `flare` 块已同步（备份 `trail_rework.json.bak-0.20.0`）。
+
+### 56.6 进游戏看这三处
+
+1. **烟团大小**：投一颗热诱弹，尾迹两侧的烟团一眼能看出参差（0.7…3.8 再叠 ±60% 抖动、±55% 成团），
+   轮廓是凹凸不平的云，不再是一根光滑的管子。
+2. **尾巴**：寿命最后 1/3 里，烟线**逐渐变宽**（最宽到 3 倍）、烟团同步**长大**（也到 3 倍），同时整体变淡 ——
+   是「散开」而不是「擦掉」，看不出任何一刀切的边界。
+3. **颜色**：最亮最白的地方在热诱弹附近，往后逐渐变暗发灰（176,182,194 方向）再淡出；
+   不再是「最老的尾巴最白、然后突然没了」。
+
+> 想微调：`profiles.flare.dissolve_spread` = 烟线扩散强度（0 = 关回 0.19.1 的等宽淡出，2.0 = 3 倍）；
+> `puff_dissolve_growth` = 烟团扩散；`puff_size_jitter` / `puff_clump` = 大小波动强度；
+> `life_fade_start` 越小扩散开始得越早。
+
+---
+
+## 五十七、0.20.1：气动尾迹不再「发光」
+
+### 57.1 现象
+
+气动尾迹发生器（aerodynamic trail creator 方块）拉出来的尾迹**像一根发光的白管子**，夜里尤其明显。
+要求：把亮度去掉。
+
+### 57.2 两个原因叠在一起（都在气动这一条路上）
+
+| # | 原因 | 细节 |
+|---|---|---|
+| 1 | 颜色是**方块 GUI 的颜色**（`aerodynamic.use_block_color = true`），出厂纯白 `255,255,255` | 我们的条带**不打光**（`POSITION_TEX_COLOR` + 自建 core shader，没有 lightmap、没有法线着色），顶点色多少就画多少。纯白 = 屏幕能到的最亮，于是它看起来像**光源**而不是烟 |
+| 2 | `alphaScale = 方块alpha / reference_alpha`，而 `reference_alpha = 118`、方块 GUI 的 alpha 出厂是 **255** | 255/118 = **2.16 倍**；`alpha_max 120 × 2.16 = 259 → 夹到 255`，整条尾迹被顶成**完全不透明的白**。这是「发光」最直接的那一半 |
+
+只有气动这条会踩到：导弹 / 火箭 / 热诱弹的颜色在 profile 里（虽然也是白），但它们的 alpha 从来没有这个
+2.16 倍放大，也到不了 255。
+
+### 57.3 改法（只动气动尾迹）
+
+1. **新键 `profiles.<name>.brightness`**（0.05…1.5，默认 **1.0 = 原样**）：`TrailSettings.dim()` 把它乘到 RGB 上；
+   `1.0` 时**原样返回**（不是乘完再取整），所以没设这个键的 profile 一个字节都不变。应用点只有两处：
+   `emit()`（烟线 + 头部）和烟团颜色。`profiles.aero.brightness = 0.62` → 纯白 (255,255,255) 变成
+   **(158,158,158)** 的烟灰；其他颜色同比变暗，色相不变。
+2. **alpha 不许再被放大**：`AerodynamicTrailFxMixin` 里
+   `alphaScale = min(1.0, 方块alpha / reference_alpha)` —— 方块 alpha 只能让尾迹**更淡**，不能超过 profile
+   自己的 `alpha_max`（120）。原来那 2.16 倍就是「不透明一根」的来源。
+3. `profiles.aero` 其余参数一个没动（`alpha_max 120`、`fade_in`、宽度 0.08→0.62 全保持），
+   所以形状、浓度分布、尺寸跟 0.20.0 一样，只是**不再白得发亮**。
+
+### 57.4 想再调
+
+| 想要 | 改哪 |
+|---|---|
+| 更淡（像很稀的排气） | `profiles.aero.brightness` 往 0.4 走（0.05 是下限） |
+| 更亮 / 回到 0.20.0 的观感 | `brightness = 1.0` |
+| 更浓（不是更亮） | `profiles.aero.alpha_max` 往上（现在 120）；brightness 只改颜色不改浓度 |
+| 用你给发生器设的颜色 | 保持 `aerodynamic.use_block_color = true`；brightness 会照样把它压到 62% |
+
+### 57.5 验证
+
+- 新断言 8 条（`CountermeasureTest`）：`brightness` 解析 / 夹取、`dim(0xFFFFFF) = 158`、逐通道
+  （`0xFF8040 → 158 / 79`）、黑色仍是黑、**默认 profile 的 `dim()` 必须原样返回原色**。
+- 配置级断言 2 条：`profiles.aero.brightness = 0.62`、`profiles.missile` 没有这个键。
+- 不变量表 243 → **245 条**，19 用例全绿零漂移。
+- 编译：44 个源文件 / 98 条目；jar `dist\trail_rework-0.20.1.jar` **246688 字节**，
+  sha256 `5e933d9c0aa67e6206dd5661961ea74fee1ca411525039de8b6e6f37c473ac57`。
+- 两份 live config 的 `profiles.aero` 已加 `brightness: 0.62`（备份 `trail_rework.json.bak-0.20.1`）。
+
+### 57.6 进游戏看这三处
+
+1. **白天**：发生器拉出的尾迹是**灰烟**，不再是白亮条（白色被压到 158 灰）。
+2. **夜里 / 逆光**：不再像自发光灯管 —— 和导弹尾迹的观感一致了。
+3. **浓度**：形状粗细没变，也不会再有「完全不透明的一根」——最浓处停在 `alpha_max 120`。
+
+> 如果还觉得亮：先看 `aerodynamic.use_block_color` 是不是 true（是的话颜色来自方块，可能你给方块设的就是
+> 纯白），再把 `profiles.aero.brightness` 降到 0.45 左右。
+
+## 五十八、0.20.2：气动尾迹的「拉烟器」
+
+要求：给气动尾迹发生器加一个「拉烟器」功能。启用后这条尾迹不再是平滑均匀的细烟，而是在**保持「发生处尖锥、到后方渐变变粗」的基本形状**的前提下，变成像热诱弹尾迹那样：烟线凹凸不平、挂着一堆大小不一的烟团，消散也照 0.20.0 的热诱弹那套（扩散变宽变淡、最多 3 倍）。
+
+### 58.1 开关在哪
+
+| 位置 | 用法 |
+|---|---|
+| 发生器 GUI 里新加的一行 | `[−] [留存: x.xs] [+] [拉烟器: 关]`，点最后那个按钮变「开」（只影响**你正对着的那一台**发生器） |
+| `/trailrework smoker` | 只报状态：功能开关、派生的 profile 名、你正对着的那台是开是关、它现在长什么样（wobble / 烟团密度 / 扩散倍数） |
+| `/trailrework smoker toggle` | 不开 GUI 也能切：切的是你正对着的那台发生器 |
+| `config\trail_rework.json` | `aerodynamic.smoker` 整块：细节参数（见 58.8 的表） |
+
+开关按**发生器本体**记（尾迹 key = `子物理体 uuid ^ 方块坐标`），落盘在 `config/trail_rework_aero_smoker.json`（`{"<key>": true}`，和 `trail_rework_aero.json` 一个套路）。
+
+### 58.2 为什么「基本形状」变不了
+
+`aerodynamic.smoker` **不是**第二个 profile，而是一层「覆盖」：代码里先 `profiles.<base>.copy()`，再把 `smoker` 这个 JSON 块用**同一套 `TrailSettings.read()`** 读上去。
+
+于是下面这些属性一个字节都没动过（实测断言见 58.7）：
+
+| 属性 | 值 | 来源 |
+|---|---|---|
+| 起点是不是尖的 | `taper_length 2` → `taper(0) = 0` | 基础 profile |
+| 长度渐变 | `gradient_mode length` / `ramp_length 40` / `ramp_exponent 2` | 基础 profile |
+| 粗细 | `width_start 0.08 → width_end 0.62` | 基础 profile |
+| 浓度曲线 | `alpha_curve fade_in` / `alpha_max 120` / `head_alpha_fraction 0.12` | 基础 profile |
+| 颜色 / 亮度 | 方块颜色 + `brightness 0.62`（0.20.1 的去发光） | 基础 profile |
+| 寿命 / 渲染距离 | `lifetime_ticks 200` / `render_distance 8192` | 基础 profile |
+
+改 `profiles.aero` 时拉烟器**跟着一起变**（它每次热加载都会重新 copy 一遍）。派生出来的 profile 名字是 `aero+smoke`，只活在内存里，不会写回 config。
+
+### 58.3 烟线是怎么「凹凸不平」的：新键 `ribbon_wobble`
+
+- 范围 0…1，**默认 0**，`0` 时 `ribbonLump()` 返回**严格 1.0**（`x * 1.0 == x`，所以导弹 / 火箭 / 热诱弹 / 普通气动尾迹一个像素都不变）。
+- 它是**乘在渐变已经算出来的宽度上**的（`width(t) * dissolveWiden * taper * lump`），所以不会改包络：锥尖还是 0，尾端还是 0.62。
+- 噪声坐标是**采样点自己的 `createdAt`**，不是它在队列里的下标 —— 老采样被裁掉时凸起不会顺着带子爬（下标类噪声的经典毛病）。
+- 两个八度：周期 2.5 tick + 6.5 tick（按 0.72 / 0.28 混合）。采样是每 tick 一个，所以 100 m/s 时 2.5 tick 的凸起在空间上就是十几格；慢速时自然变短 —— 这才是真烟雾的尺度行为。
+- 不用「每个采样一个随机常数」的原因：那会让相邻采样的宽度整段跳变，看着是抖动的锯齿。实测 0.1 tick 内最大变化 **0.034**（连续），随机常数会是 ~0.9。
+
+### 58.4 烟团：为什么不会把尖头毁掉
+
+烟团全部复用 0.20.0 的键（`puff_density 1.8`、`puff_size_jitter 0.6`、`puff_clump 0.55`、`puff_size_growth 0.85`、`puff_spread_growth 1.4`），关键是**尺寸按当地烟线宽度算**：
+
+```
+halfWidth = width(param) * widthFactors[index]        // 已经含 taper / lump / 扩散
+puffSize  = 绝对下限(puff_size_min/max) * growth + puff_size_fraction * halfWidth * (0.6 + 0.8 * u)
+           再乘 clump * jitter
+```
+
+锥尖处 `taper ≈ 0 → halfWidth ≈ 0`，烟团也跟着趋近 0（`puff_size_min 0.05` 只是兜底），所以**尖头上不会鼓出一团**。往后 `halfWidth` 到 0.62，烟团直径大约等于整条烟线的宽度，`clump`/`jitter` 让它一会儿戳出去、一会儿缩回来 —— 这就是「大小不均匀」的观感。
+
+### 58.5 消散：照 0.20.0 的热诱弹那一套
+
+| 键 | 值 | 效果 |
+|---|---|---|
+| `life_fade_start` | `0.30` | 寿命 30% 之后开始扩散（和热诱弹出厂值一样） |
+| `dissolve_spread` | `2.0` | 烟线宽度 `1 + 2.0 × dissolve^0.75` → 末段**恰好 3 倍** |
+| `puff_dissolve_growth` | `2.0` | 烟团同样的 3 倍 |
+| `dissolve_color_rgb` + `dissolve_mix` | `[176,182,194]` / `0.5` | 尾段颜色往冷灰走，再被 `brightness 0.62` 压暗 → 是真在变淡而不是被擦掉 |
+
+注意扩散和烟团尺寸是**同步**长的（烟团跟着 `halfWidth`），所以尾巴不会出现「一条宽烟线包着一堆小团」这种比例错乱。
+
+### 58.6 开关怎么落到「那一台」发生器上（这轮的工程点）
+
+飞控把这个方块的菜单开到客户端时**没有带方块坐标**：`AerodynamicTrailCreatorMenu` 的网络构造器直接传 `blockEntity = null`（拿到的只有一个 10 个 int 的 `ContainerData`）。而物理体上的方块又不在主世界 `ClientLevel` 里 —— 所以 0.4.2 那个「在玩家附近 17³ 里找方块实体、按坐标记」的做法对它**根本不成立**（留存时间那个功能就是这么时灵时不灵的：只有飞机正好停在当初开 GUI 的地方才生效）。
+
+但客户端其实拿得到方块实体本体：飞控自己的 `AerodynamicTrailClientEffects.sampleCreators` 就是遍历
+`ClientSubLevel.getPlot().getLoadedChunks()` → `LevelChunk.getBlockEntities()`。`AeroSmoker` 走同一条路（全反射，Sable 仍是软依赖）：
+
+1. `SableSubLevels.snapshot()` 拿到所有物理体（uuid + pose）；
+2. 每个体遍历 plot 里已加载的方块实体，挑出 `ace.flight.block.AerodynamicTrailCreatorBlockEntity`；
+3. 用位姿把它的 plot 坐标换算到世界坐标；
+4. 选**视线 60° 以内、最近的那台**（视线里没有就退化成最近的那台）；
+5. key 用 `TrailConfig.aeroKey(uuid, blockPos)` —— 和接管侧 `AerodynamicTrailFxMixin` **同一个函数**（下面 58.7 有一条断言专门钉住这个公式），所以开关一定落在你看着的那台发生器上，并且跟着它飞到哪都在。
+
+几个副作用都是想要的方向：
+
+- 子物理体移动不影响开关（key 里是 plot 坐标 + 体 uuid，不含世界坐标）；
+- 蓝图重新粘贴 / 拆了重装 → 新 uuid → 开关回到「关」（不会串到别的飞机上，也不会莫名其妙拉烟）；
+- 找不到发生器时按钮显示 `拉烟器: ?`，点它不产生任何状态；
+- Sable 换 API 时 `AeroSmoker.resolve()` 只报一次警告，GUI 显示 `?`，其它功能一个都不受影响。
+
+### 58.7 顺手修的一处 GUI 重叠
+
+0.4.2 加的那行控件在 `topPos + 128`，而飞控自己的「默认 / 模型」按钮在 `topPos + 133..151` —— 我们的按钮**正压在上面**（把它挡掉了一半，还抢点击）。这次把整行挪进面板里真正的空带 `topPos + 152..170`（面板 284×299，色板从 171 开始），顺便把放不下的「长度: 不可用」永久标签换成「留存」按钮上的 tooltip。
+
+### 58.8 验证
+
+- **新增 43 条断言**（`AeroScopeTest`）：配置 11 条、派生 profile 保持基础形状 17 条、锥形包络 3 条、`ribbon_wobble` 6 条、消散 4 条、key / 开关状态 5 条（含一次真开关：关 → 开 → 关）。
+- 其中三条是这轮的「不许变」：
+  - `smoker keeps the cone envelope (tip -> thick tail)`：沿距离 `width(u) × taper(d)` **单调不减**（81 个采样点）；
+  - `smoker tip is still a point`：`taper(0) = 0`；
+  - `smoker key matches the takeover formula`：GUI 侧算的 key 必须逐位等于接管侧的公式。
+- 不变量表 245 → **265 条**，19 用例全绿零漂移。
+- 编译：45 个源文件 / 101 条目；jar `dist\trail_rework-0.20.2.jar` **255935 字节**，
+  sha256 `f43a9daafd953b0b6664eb844d62dc55410c959021bef5147e1cd078be0dc5d4`。
+- 服务端 dist 审计：`SonicCluster / SonicProfiles / SonicBoomServer / SableBlueprintAdapter / SableSubLevels / SonicRules / TrailSettings` 的 `net/minecraft/client` 引用仍是 **0**（`AeroSmoker` 只在客户端）。
+- 两份 live config 的 `aerodynamic` 已加 `smoker` 块（备份 `trail_rework.json.bak-0.20.2`，diff 只多了这一个键，`profiles.aero` 逐字节相同）。
+
+### 58.9 想再调
+
+| 想要 | 改哪 |
+|---|---|
+| 凸得更厉害 / 更平滑 | `aerodynamic.smoker.ribbon_wobble`（0.45 → 0.6 / 0.2；0 = 完全平滑） |
+| 烟团更多 / 更大 | `puff_density`（1.8）/ `puff_size_fraction`（1.8，相对烟线宽度） |
+| 烟团更「成团」 | `puff_clump`（0.55，整段一起大/小）/ `puff_size_jitter`（0.6，单个团的大小波动） |
+| 消散更早 / 更猛 | `life_fade_start` 往 0.2 走 / `dissolve_spread` 往上（别超 2.0，否则不是 3 倍） |
+| 尾段颜色 | `dissolve_color_rgb` + `dissolve_mix`（0 = 不渐变） |
+| 只改这一条尾迹的粗细 / 颜色 / 寿命 | 还是改 `profiles.aero`（拉烟器继承它） |
+| 整个功能关掉 | `aerodynamic.smoker.enabled: false`，或者把 `smoker` 整块删掉（缺块 = 这个版本没有拉烟器，GUI 那行灰掉） |
+
+### 58.10 进游戏看这三处
+
+1. **站到飞机旁边、看着那台气动尾迹发生器**，右键开 GUI：多出来一行 `[−][留存: x.xs][+][拉烟器: 关]`，同时飞控自己的「默认 / 模型」按钮**终于是完整露出来的**了。点「拉烟器」→ 变「开」。
+2. **起飞**：发生器处**仍然是尖的**，往后十几格开始变成一根凹凸不平的烟线，上面挂着一团团大小不一的灰烟，越往后越粗、烟团越大。
+3. **回头看尾巴末端**：烟线变宽变淡、烟团变大变淡、颜色偏冷灰，最多扩散到自身 3 倍 —— 和热诱弹一样的消散方式。再点一次开关立刻回到原来那条平滑细烟。
+
+> 如果点了「拉烟器」但看不到变化：先 `/trailrework smoker` 看 `state=` 是不是 `on`（不是的话说明按钮没找到发生器，站近一点、正对着它再点），再看 `profile=` 是不是 `aero+smoke`（是 `-` 说明 config 里 `aerodynamic.smoker` 没读到）。
+
+## 五十九、0.20.3：拉烟器的烟**全部照搬热诱弹**
+
+反馈：0.20.2 的拉烟器「烟团太少了」，要求保持基本形状（发生处尖锥 → 到后方变粗）不变，**其余处理全部照搬热诱弹尾迹**。
+
+### 59.1 结论：只改 `aerodynamic.smoker` 的数值，一行代码没动
+
+0.20.2 的机制本来就是「在基础 profile 副本上读一组覆盖键」，所以这轮只是把**烟本身**的 14 个键换成 `profiles.flare` 的出厂值：
+
+| 键 | 0.20.2（我自己调的比例值） | 0.20.3（= `profiles.flare`） |
+|---|---|---|
+| `puff_density` | 1.8 | **3** |
+| `puff_size_min` / `puff_size_max` | 0.05 / 0.18 | **0.7 / 3.8**（绝对格数） |
+| `puff_size_fraction` | 1.8 | **0**（不再按烟线宽度缩放） |
+| `puff_width_fraction` | 0.55 | **0** |
+| `puff_spread` | 0.05 | **1.0** |
+| `puff_spread_growth` | 1.4 | **1.5** |
+| `puff_alpha` | 0.7 | **0.75** |
+| `puff_size_growth` | 0.85 | **0.9** |
+| `puff_size_jitter` / `puff_clump` | 0.6 / 0.55 | 0.6 / 0.55（本来就一样） |
+| `puff_dissolve_growth` | 2.0 | 2.0（本来就一样） |
+| `life_fade_start` / `dissolve_spread` | 0.30 / 2.0 | 0.30 / 2.0（本来就一样） |
+| `dissolve_color_rgb` / `dissolve_mix` | `[176,182,194]` / 0.5 | 一样 |
+
+所以现在「烟团密度、尺寸、散布、大小波动、成团、消散扩散、消散变色」**逐个等于热诱弹**，一条断言直接比对两张表（`smoker copies every smoke key of the flare`，13 个数字键 + 消散颜色 RGB，13/13 全等）。
+
+### 59.2 形状仍然是 `profiles.aero` 的（一个字节没变）
+
+`aerodynamic.smoker` 里**没有**任何形状键，它们继续从基础 profile 继承：
+
+- 尖头：`taper_length 2` → `taper(0) = 0`；
+- 长度渐变：`gradient_mode length` / `ramp_length 40` / `ramp_exponent 2`；
+- 宽度：`width_start 0.08 → width_end 0.62`；
+- 浓度：`alpha_curve fade_in` / `alpha_max 120` / `head_alpha_fraction 0.12`；
+- 寿命 / 颜色 / 亮度：`lifetime_ticks 200` / 方块颜色 / `brightness 0.62`。
+
+不变量 `smoker keeps the cone envelope (tip -> thick tail)`（沿距离 `width×taper` 81 个采样单调不减）和 `smoker tip is still a point` 仍然是绿的。
+
+### 59.3 两个要留意的副作用（都是「照搬」的直接后果）
+
+1. **烟团比烟线粗得多**：热诱弹的 0.7–3.8 格是配它自己 3.4–5.2 格宽的烟线定的；搬到 1.24 格宽的气动尾迹上，冒出来的烟云比中间那条细线宽好几倍——这正是「拉烟」该有的样子，但如果哪天觉得锥尖那圈糊成一团，把 `puff_size_fraction` 从 0 调到 1.0 左右，烟团就会跟着当地烟线宽度收细（锥尖自动变细）。
+2. **几何量变多**：烟团密度 3/采样 × `max_samples 220` ≈ 660 团/台（每团 12 个四边形）。热诱弹那条烟线只有 100 格左右，气动这条能到上千格，所以远处烟团其实已经小于一个像素。真要省性能就把 `aerodynamic.smoker.puff_density` 降到 2、或者调小 `profiles.aero.max_samples`（后者会缩短尾迹长度，形状不变）。
+
+### 59.4 仍然只属于拉烟器、热诱弹没有的那个键
+
+`ribbon_wobble = 0.45`：它管的是**烟线本身**凹凸（乘在渐变宽度上），热诱弹没有这个键（它的凹凸全靠烟团）。这是你前面明确要的「烟线凹凸不平」，留着；想完全照热诱弹就设 `0`。
+
+### 59.5 验证
+
+- `AeroScopeTest` 新增/改写 8 条断言：`puff_density 3` / `puff_size_min 0.7` / `puff_size_max 3.8` / `puff_spread 1.0` / `puff_alpha 0.75` / `puff_size_growth 0.9` / `puff_spread_growth 1.5` / **`smoker copies every smoke key of the flare` = 13.0** / 消散颜色 RGB 相等 / `size_fraction 0` / `width_fraction 0`。
+- 不变量表 265 → **270 条**，19 用例全绿零漂移。
+- 编译：45 个源文件 / 101 条目；jar `dist\trail_rework-0.20.3.jar` **256370 字节**，
+  sha256 `a4260751219bd1092dd59313d27374abfb99e2e3376b687ee892df4e8214e9d2`。
+- 两份 live config 的 `aerodynamic.smoker` 已同步成同一组值（备份 `trail_rework.json.bak-0.20.3`；
+  diff 只在这一个块里，`profiles.*` 逐字节相同）。
+
+### 59.6 进游戏看这三处
+
+1. **起飞**：发生器处还是尖的，但往后**立刻**是密实的烟团（每采样 3 团、最大 3.8 格），不再是 0.20.2 那种稀稀拉拉的小球。
+2. **形态**：烟线本身（那条细带）保持「尖 → 粗」，外面的烟云越往后越大越散（`puff_size_growth 0.9` + `puff_spread_growth 1.5`，和热诱弹一样）。
+3. **消散**：尾段烟线和烟团一起涨到 3 倍、颜色偏冷灰，和热诱弹的尾巴一模一样。
+
+## 六十、0.20.4：扩散 1.5 倍 / 母线外凸 / 扩散改成按时间 / 主烟线变淡
+
+四条反馈一起改：
+
+1. 「烟扩散的范围太大了，改完扩散 1.5 倍」
+2. 「尾迹烟线从尖到粗形成的圆锥的母线是凹进去的，要稍稍往外凸一些」（拉烟器 + 气动尾迹两个模式）
+3. 「拉烟器模式下主烟线应该淡一些，让视觉上认为尾迹由烟团组成」
+4. 「尾迹的扩散要随时间而不是随轨迹拉出的长度」（两个模式）
+
+### 60.1 扩散：3 倍 → 1.5 倍
+
+`dissolve_spread` / `puff_dissolve_growth` 都是 `1 + 值 × dissolve^0.75`，所以「1.5 倍」= **0.5**：
+
+| 键 | 0.20.3 | 0.20.4 |
+|---|---|---|
+| `aerodynamic.smoker.dissolve_spread`（拉烟器烟线） | 2.0（3 倍） | **0.5（1.5 倍）** |
+| `aerodynamic.smoker.puff_dissolve_growth`（拉烟器烟团） | 2.0（3 倍） | **0.5（1.5 倍）** |
+| `profiles.aero.dissolve_spread`（普通气动模式） | 1.8（2.8 倍） | **0.5（1.5 倍）** |
+
+`profiles.flare` 自己**没动**（它还是 3 倍，0.20.0 已经验收过的那条尾巴）。
+
+### 60.2 母线：凹 → 稍稍外凸
+
+母线 = 宽度随「离尖头的距离」怎么长。原来 `profiles.aero.ramp_exponent = 2.0`，即 `宽度 ∝ (距离/40)²`：
+
+```
+  2.0（凹 / 漏斗，原来）        0.8（外凸，现在）
+  宽度                           宽度
+   │        ___/                  │      __/
+   │     __/                      │   __/
+   │   _/                         │ _/
+   │  /                           │/
+   └─────────── 距离              └─────────── 距离
+```
+
+改成 **0.8** 之后，尖头后面**先快速鼓出来**、往后才慢慢走到满宽 —— 就是母线往外凸。实测（`AeroScopeTest`）：
+半程处半宽 **0.390**，直线插值只有 0.35，所以确实是外凸；2 格处半宽 0.081 → **0.129**（同一处更胖了一点，
+`LengthGradientTest` 的期望区间已同步）。
+
+两个模式共用这个键（拉烟器是从 `profiles.aero` 拷贝的），所以一起变。
+
+### 60.3 扩散改成按时间（这轮真正的坑）
+
+原来有两个地方是「随拉出的长度」：
+
+1. **主干宽度/浓度**：`gradient_mode length` + `ramp_length 40` —— 一个采样点只有掉到后面 40 格以外才长到满宽，
+   所以形状跟着「飞出多远」走。新键 **`profiles.*.ramp_ticks`**（默认 0 = 保持旧的按距离）：
+   `u = 采样年龄 / ramp_ticks`，`profiles.aero` 设 **8 tick（0.4 秒）**。
+   8 tick 在 5 格/tick 时正好是 40 格 —— 所以**巡航速度下看着和以前一样**，但它是按年龄算的：
+   飞机慢下来，锥就变短（烟雾在原地长大）；快起来，锥就拉长。
+2. **烟团的消散**（这才是「扩散像被拉出来」的元凶）：`TrailRenderer.renderPuffs` 里
+   `lifeFraction = parameters[index]` —— 拿的是**渐变参数**，对 length 渐变的条带来说就是「离尖头多远」，
+   于是烟团在前 40 格内就已经被算成「快死了」，直接涨到最大、变灰。现在改成
+   `lifeFraction = 采样年龄 / 寿命`（和烟线同一个口径）。普通气动模式没有烟团，所以这条只影响拉烟器。
+
+!!! 一个必须知道的副作用：按时间之后，**慢速时尖头那截会很快长满**（0.25 格/tick 那种速度下，2 格之外
+的采样已经 8 tick 了）。所以 `LengthGradientTest` 里那条「2 格处 0.08」的老断言在旧测试速度下必然变，
+那个用例现在**显式把 `rampTicks` 设回 0** 去量距离渐变本身的几何（锥度 / 40 格剖面），时间渐变的行为由
+`AeroScopeTest` 的包络用例覆盖。真实飞行（5…15 格/tick）时 8 tick 对应 40…120 格，锥还是那个锥。
+
+### 60.4 主烟线变淡：新键 `profiles.*.ribbon_alpha`
+
+新键 **`ribbon_alpha`**（0…1，默认 **1.0 = 原样**），`TrailRenderer.emit()` 里只乘在**条带**的 alpha 上；
+烟团的 alpha 直接取 profile 值，**不受它影响**。`aerodynamic.smoker.ribbon_alpha = 0.5`：
+
+- 主烟线用一半的浓度画 → 视觉上尾迹是「一团团烟」而不是「一条带 + 烟团」；
+- 烟团仍然是 0.75 × `alpha_max 120` 的浓度，所以整体不会变淡，只是主次关系换了。
+
+### 60.5 验证
+
+- `AeroScopeTest` 新增/改写 12 条断言：`ramp_ticks 8` / `ramp_exponent 0.8` / 外凸判定（半程 0.390 > 直线 0.35）/
+  1.5 倍扩散（线 + 团 + 配置）/ `ribbon_alpha 0.5` / 默认 profile 的 `ribbon_alpha` 必须仍是 1.0 /
+  11 个烟团键仍与 `profiles.flare` 全等（扩散两个键是唯一例外，单独断言 0.5）。
+- `CountermeasureTest` 的「气动模式保持自己的扩散」1.8 → 0.5；`LengthGradientTest` 显式关掉 `ramp_ticks`
+  量距离渐变几何，期望区间 0.05…0.12 → **0.125…0.135**。
+- 不变量表 270 → **279 条**，19 用例全绿零漂移。
+- 编译：45 个源文件 / 101 条目；jar `dist\trail_rework-0.20.4.jar` **257304 字节**，
+  sha256 `2dee76ea381bef39495e1394abaa1a70e8e2ee900027c13d5f543cea6f51d227`。
+- 两份 live config 已同步（备份 `trail_rework.json.bak-0.20.4`；只动了 `aerodynamic.smoker` 与
+  `profiles.aero` 两个块，`profiles.missile / rocket / flare / taov_rocket` 逐字节相同）。
+
+### 60.6 进游戏看这三处
+
+1. **母线**：站在侧后方看尾迹的轮廓 —— 从尖头往后是「先鼓出来、再慢慢变宽」，不再是「一直细、快到 40 格才张开」的漏斗。普通模式和拉烟器模式都是。
+2. **拉烟器**：主烟线明显淡了，看到的主要是一团团烟；尾巴最多只涨到 1.5 倍（以前 3 倍），不再摊成一大片。
+3. **按时间**：减速/盘旋时尾迹锥会变短（烟在原地长大），加速时变长 —— 不再是固定 40 格。
+
+> 想调：锥的胖瘦 → `profiles.aero.ramp_exponent`（0.6 更鼓、1.0 直线、2.0 回到旧漏斗）；
+> 长满时间 → `profiles.aero.ramp_ticks`（0 = 回到按距离的 40 格）；主烟线浓度 → `aerodynamic.smoker.ribbon_alpha`。
+
+## 六十一、0.20.5：烟团从「一节一节的 ppt」改成连续平滑
+
+反馈：烟团的生成、消散、变化都是「一秒一秒」跳的，像 ppt，要流畅顺滑。
+
+### 61.1 根因：烟团只长在采样点上，而采样点每 tick 一个
+
+飞控每 tick 采样一次发生器位置（20 次/秒），`renderPuffs` 原来是**每个采样点摆一组烟团**（`puff_density` 3 个）。
+所以：
+
+- 飞机 5 格/tick 时，烟团是**每 5 格一簇**、簇与簇之间有 2 格以上的空洞 —— 视觉上是一条「一串团子」的虚线；
+- 飞机 12 格/tick 时，同样的 3 个团子被摊到 12 格上，空洞 4…6 格（新加的 `SmokeSmoothnessTest` 实测：最长空洞 **6 格**）；
+- 每一簇是**同一瞬间整组出生**（20 次/秒一次一批），又在采样被裁掉时整组消失 —— 这就是「ppt」的观感。
+
+### 61.2 改法一：烟团铺在「段」上，不再堆在点上
+
+每个采样点的整组烟团现在**沿它闭合的那一段（上一采样点 → 本采样点）铺开**：第 k 个团子在 `along = (k+0.5)/n`
+处，位置、年龄、渐变参数、宽度因子、浓度因子**全部按 along 线性插值**。于是：
+
+- 相邻两簇互相填满对方的空隙 → 尾迹被铺满；
+- 每个团子的年龄跟着它的位置走 → 沿尾迹的浓淡/大小是连续的，不是「一簇一簇」的。
+
+### 61.3 改法二：团子数量按**距离**算，不再按采样点算（新键 `puff_step`）
+
+`puff_density` 是「每采样点几组」，所以每格的组数会随速度变化。新键 **`profiles.*.puff_step`**（格/组，
+默认 0 = 关，仍用 `puff_density`）：一段的长度除以 `puff_step` 就是这一段的组数（上限 8 组），
+拉烟器设 **2.0 格**。实测空洞：
+
+| 速度 | 改之前（每采样点 3 组） | 改之后（`puff_step 2`） |
+|---|---|---|
+| 5 格/tick | 2 格 | **0 格** |
+| 12 格/tick | 6 格 | **1 格** |
+
+### 61.4 改法三：每个团子自己淡入淡出（新键 `puff_fade_ticks`）
+
+新键 **`profiles.*.puff_fade_ticks`**（tick，默认 0 = 关），拉烟器设 **6**：
+`puffFade(age, life) = smoothstep(0, fade, age) × smoothstep(0, fade, life - age)`，
+既乘在 alpha 上也乘在尺寸上（`0.6 + 0.4 × fade`）。于是新团子是**从 60% 大小慢慢涨出来**、
+末尾也是慢慢收掉，不再「啪」一下出现/消失；`alpha <= 4` 那个截断也不再是硬台阶。
+
+### 61.5 改法四：顺手把烟团的绘制改成零分配
+
+`puffBlob` 原来每个团子要 new 三十多个 `Vec3`（6 个扇区 × 6 个点 + 基向量）；660 个团子就是每帧两万多个
+临时对象，GC 一顿一顿的（这也是「跳」的一个来源）。现在全部用 double 直接算 + 已有的
+`quad(double...)` 重载，**一个对象都不建**；烟团的相机侧向量也提前打包成 `double[]` 传进去
+（`storePuffSide`），不再为每个团子 new `Vec3`。几何逐顶点等价，观感不变。
+
+### 61.6 验证
+
+- **新增用例 `SmokeSmoothnessTest`**（第 20 个）：以 3 格烟团 + 0.05 格细带渲染一条直线尾迹，
+  只统计「偏离中心线 > 0.6 格」的顶点（也就是烟团），按 1 格切片量**最长空洞**：
+  5 格/tick = **0 格**，12 格/tick = **1 格**（旧实现分别是 2 和 6）。
+- `AeroScopeTest` 新增 5 条：`puff_fade_ticks 6`、`puffFade` 在 0 时严格 1.0、出生为 0、中段为 1、到寿为 0。
+- 不变量表 279 → **283 条**，**20 个用例**全绿零漂移。
+- 编译：45 个源文件 / 101 条目；jar `dist\trail_rework-0.20.5.jar` **259113 字节**，
+  sha256 `18e1bbc962b3832e0d269a40f58931e7d060fc71f5fc98a6273709cecf21064f`。
+- 两份 live config 的 `aerodynamic.smoker` 已加 `puff_fade_ticks 6` / `puff_step 2.0`（备份 `.bak-0.20.5`）。
+
+### 61.7 进游戏看这三处
+
+1. **贴地/侧后方慢速掠过尾迹**：烟团是连续的一片，不再是「一串团子中间有空隙」。
+2. **看新团子出生**：从 60% 大小慢慢涨出来、末尾慢慢收掉，不再有「啪」的一下。
+3. **高速飞**：速度再快也是连续的（`puff_step` 让组数跟着段长走），不会又变成虚线。
+
+> 想调：`aerodynamic.smoker.puff_step` 越小越密（1.5 更浓、3 更省顶点，单段上限 8 组）；
+> 淡入淡出时长 → `puff_fade_ticks`（0 = 关，回到硬出现）；烟团总数还想加 → 同时调小 `puff_step`。
+
+## 六十二、0.20.6：烟团更小更密，并且「服务器只说自己画在哪」
+
+这一轮的反馈其实是三句话，第三句是架构要求，前两句是现象：
+
+1. 服务端那边没换，还是像 ppt 一样，这正常吗？
+2. 这些烟团有些太大了，要更小、更密的烟团。
+3. 需要的是服务器那边只告诉**在哪里**渲染，渲染的效果、频率都在客户端这边处理，**旨在不增加服务器负担**。
+
+### 62.1 先回答「服务端没换，为什么还是 ppt」：因为服务端根本不参与这件事
+
+尾迹（气动 / 拉烟器 / 热诱弹 / 导弹 / 火箭）**没有一行代码跑在服务端**：
+
+- 采样：`EntityTrailDriver.onClientTick` 在**客户端**每 tick 从实体自己的运动里取一个点，写进 `TrailStore`
+  （一个纯内存的静态表，只存在于客户端）。
+- 绘制：`TrailRenderer.onRenderLevelStage` 挂在 `RenderLevelStageEvent` 上，**每帧**把存下来的采样点重新算成
+  条带 + 烟团顶点。烟团的年龄、参数、宽度、alpha 全都是「当前帧」算出来的，不是 tick 里存好的。
+- 注册：这一整条链路只在 `TrailRework.ClientOnly.init()` 里注册，服务端加载这个模组时**这个类根本不会被加载**。
+
+所以：
+
+- 换不换服务端的 jar，对烟长什么样、多久变一次**一点影响都没有**；「服务端没换所以还是 ppt」这个推论不成立，
+  但**结果完全可以预期**——因为服务端本来就不发关于烟团的任何东西。
+- 如果客户端已经装了 0.20.6 还是觉得像 ppt，那问题只可能在客户端这一侧（旧 jar 没被替换 / 装了两个版本 /
+  改的是服务端那份 mods 目录）。现在一条命令就能确认：`/trailrework status` 的**第一行**是
+  `trail_rework <版本>`，它是**客户端命令**（`RegisterClientCommandsEvent`），打印的就是**正在画尾迹的那个 jar**。
+- 服务端唯一和「在哪」有关的东西是**音爆云**：它发 `spawn / pose / dismiss`，内容是一个位置（和形状种子）。
+  音爆云的形状、闪烁、时间轴都在客户端 `SonicBoom` 里算，服务端不参与画，也不参与每一帧。
+
+### 62.2 烟团：更小、更密（只动数值，形状仍然一个字节没变）
+
+`profiles.aero` / `taper` / `ramp` / `width_*` / `alpha_*` / `lifetime` / 颜色 / 亮度**全部没动**，改的只有
+`aerodynamic.smoker` 里烟团自己的那几个键（热诱弹 `profiles.flare` 一个字节没动）：
+
+| 键 | 0.20.5 | 0.20.6 | 作用 |
+|---|---|---|---|
+| `puff_size_min` | 0.7 | **0.45** | 最小团子 |
+| `puff_size_max` | 3.8 | **1.5** | 最大团子（**不到原来的 40%**） |
+| `puff_size_growth` | 0.9 | **0.5** | 一生中长大的幅度 |
+| `puff_size_jitter` | 0.6 | **0.35** | 团子之间的尺寸差 |
+| `puff_clump` | 0.55 | **0.35** | 抱团程度 |
+| `puff_spread` | 1.0 | **0.6** | 横向散布（不再糊成一团大云） |
+| `puff_step` | 2.0 | **1.3** | 每 1.3 格一组（5 格/tick 时 **4 组**，原来是 3 组） |
+| `puff_density` | 3.0 | 3.0 | 每组 3 个团子（机制键，仍与热诱弹一致） |
+| `puff_fade_ticks` | 6 | 6 | 每个团子自己淡入淡出 |
+| `ribbon_alpha` | 0.5 | 0.5 | 主烟线半透明 |
+| `dissolve_spread` / `puff_dissolve_growth` | 0.5 | 0.5 | 扩散上限 1.5 倍 |
+
+密度换算：一段 5 格/tick 的采样段，0.20.5 是 `round(5/2.0)=3` 组、每组 3 个 = **9 个团子**；
+0.20.6 是 `round(5/1.3)=4` 组 × 3 = **12 个团子**，而且每个团子的体积只有原来的 ~15%（直径不到 40%）。
+所以观感是「细密的烟」而不是「几个大棉球」，同时总顶点数只涨了 33%（单段封顶 8 组）。
+速度越快段越长，组数自动跟着涨（`puffCount = round(段长 / puff_step)`，封顶 8）——这就是「频率在客户端」的具体做法。
+
+### 62.3 频率与负载：客户端每帧算，服务端一个包都不发
+
+- 烟团的「更新频率」是**渲染帧率**，不是 tick：`renderPuffs` 每帧从采样点重新插值出每个团子的年龄 / 位置 /
+  尺寸 / alpha（0.20.5 起还是**零分配**：`puffBlob(double…)` 不 new 任何 `Vec3`）。
+- 服务端上没有任何 per-puff 的数据、没有 per-puff 的包、也没有 per-puff 的 tick 工作：
+  `TrailSettings.puffFade` / `ribbonLump` 这些烟团数学**只有 `TrailRenderer` 在调**。
+- 0.20.6 在服务端 tick 路径上一行代码都没加，服务端成本**与 0.20.5 完全相同**。
+- `puff_step` 让「多少个团子」由**客户端**根据段长（也就是速度）自己决定：服务端既不知道、也不需要知道。
+
+### 62.4 新增第 21 个用例：把这套架构钉进回归
+
+新用例 `ClientRenderOnlyTest`：**读编好的 jar**（不是源码），扫每个 class 的常量池：
+
+- 渲染路径（`TrailRenderer` / `TrailStore` / `AeroSmoker` / `TrailParticles` / `TrailShaders` / `TrailCommand`）
+  必须**不含**任何服务端 / 网络标记（`SonicPayload`、`SonicNetwork`、`SonicBoomServer`、`ServerLevel`、
+  `MinecraftServer`、`ServerPlayer`、`PacketDistributor`、`IPayloadContext`）。
+- 服务端必须加载的类（`TrailSettings`、`SonicCluster`、`SonicProfiles`、`SonicBoomServer`、`SonicRules`、
+  `SableSubLevels`、`SableBlueprintAdapter`）必须**不含** `net/minecraft/client`，也不许引用 `TrailRenderer`。
+- `TrailRenderer` 里必须有 `RenderLevelStageEvent`（= 每帧画，而不是每 tick 画一次），
+  `TrailSettings` 里必须有 `puffFade`（= 烟团包络是客户端函数），渲染路径里不许出现 `CustomPacketPayload`。
+
+写这个用例时踩到一个坑，值得记下来：一开始把标记写成 `net/minecraft/server`，`TrailShaders` 立刻报 2 处命中——
+它用的是 `net/minecraft/server/packs/resources/ResourceProvider`（**资源包**，不是游戏服务端）。
+标记于是收窄成 `net/minecraft/server/level/ServerLevel` + `net/minecraft/server/MinecraftServer`，
+真正要防的是「渲染路径去问服务端」，不是「类名里带 server」。
+
+### 62.5 验证
+
+- `AeroScopeTest` 的拉烟器数值断言全部换成 0.20.6 的数：尺寸 0.45 / 1.5、散布 0.6、成长 0.5、抖动与团簇 0.35、
+  `puff_step 1.3`、`round(5/1.3)=4` 组；「与热诱弹逐键一致」从 11 个键收成 **5 个机制键**
+  （`puff_density` / `puff_spread_growth` / `puff_alpha` / `life_fade_start` / `dissolve_mix`），
+  并反过来加了「尺寸/散布**不再**等于热诱弹」两条，防止以后又漂回去。
+- 用例 **21 个**（新增 `ClientRenderOnlyTest`）、不变量 **299 条**，全绿零漂移。
+- `SmokeSmoothnessTest`：5 格/tick 最长空洞 **1 格**、12 格/tick **1 格**（阈值 1 / 2），烟线连续。
+- 编译：45 个源文件 / 101 条目；jar `dist\trail_rework-0.20.6.jar` **260174 字节**，
+  sha256 `44c74dd1311e503aacc1746c96e0cd93cf6d4643cd0f324ae9148f3187ec4243`。
+- 两份 live config（`我的战雷` / `我的战雷1.1`）的 `aerodynamic.smoker` 已改成 0.20.6 的数值
+  （备份 `.bak-0.20.6`），`profiles.flare` 仍为 0.7..3.8 / 散布 1.0。
+
+### 62.6 进游戏看这三处
+
+1. **拉烟器开着的发生器**：团子明显变小、变多，尾迹是细密的一片烟，不再是一串大棉球；
+   近看还能看到每个团子自己在淡入淡出。
+2. **`/trailrework status` 第一行**：`trail_rework 0.20.6`——这条是客户端命令，打印的就是正在画尾迹的那个 jar；
+   服务端装不装、装哪一版都不影响这一行之外的任何观感。
+3. **12 格/tick 高速掠过**：烟线仍然连续（团子数按段长自动增加），而且是一帧一帧在动，不是一秒一秒跳。
+
+> 想再小 / 再密：`aerodynamic.smoker.puff_size_max` 往下（1.2）、`puff_step` 往下（1.0，单段上限 8 组）。
+> 想回到「大团子」：`puff_size_max` 往 2.5 加、`puff_step` 往 2.5 加即可，形状不会跟着变。
+
+## 六十三、0.20.7：烟团密度 ×5，并且彻底不再按 tick 刷新
+
+反馈两句：①粒子还是太稀疏，密度提高 5 倍；②高速飞行还是一卡一卡地刷新，不要用 tick 做更新，另寻他法做成完全平滑。
+
+### 63.1 密度：`puff_step` 1.3 → 0.26（正好 5 倍）
+
+| 项 | 0.20.6 | 0.20.7 |
+|---|---|---|
+| 团子间距 `puff_step` | 1.3 格 | **0.26 格**（每 1/4 格一个） |
+| 5 格/tick 的一段 | 4 个团子 | **19 个** |
+| 单段上限（仅防瞬移爆顶点） | 8 | **48** |
+| 80 格烟带上的团子数 | 61 | **≈308** |
+
+`profiles.flare`、`profiles.aero`、尺寸 / 散布 / 抖动 / 颜色 / 形状键**一个都没动**——这轮只动密度和更新方式。
+
+### 63.2 「一卡一卡」的真正来源：烟只铺到**上一个 tick 的采样点**
+
+条带是每帧画的，但烟团原来只沿**真实采样点**铺（采样点每 tick 才来一个）：
+
+- 最新的采样点 = 本 tick 采集的位置，所以**最后一段（最多一整 tick 的行程）里没有烟**。12 格/tick 时那是一个
+  12 格宽的空洞，而且每 tick 一次性补上一整排 → 20 Hz 跳动，看起来就是「一卡一卡地刷新」。
+- 0.20.5 的时间淡入（`puff_fade_ticks 6`）又把「新烟可见」推后 6 tick：12 格/tick 时等于头后 **72 格**才开始有烟。
+
+### 63.3 改法一：把「活尖端」当成第 count+1 个采样，每帧重算
+
+- 新方法 `computeLive()`（从 `renderHead` 抽出来的同一段逻辑）：算出**当前帧**的尖端位置——实体用
+  `Mth.lerp(partial, xOld, x)` 的插值位姿，方块发射器用 `headReachVelocity × frac × tip_reach_scale`——
+  以及它对应的 age / parameter / widthFactor / alphaFactor。
+- `renderTrail` 的数组多留一格：`positions[count] = 尖端`，`renderPuffs` 遍历 **count+1** 个槽，
+  最后一段就是「最新采样 → 活尖端」，**每帧重算**。
+- 于是烟头跟着帧走（12 格/tick 时每帧约 0.2 格），不再是每 tick 跳 12 格；`SmokeSmoothnessTest` 里
+  最新采样在 z=300 时，最远的烟顶点到了 **z=304.43**（0.9 tick × 5 格 × 0.98 = 4.41，正好是插值尖端）；
+  改之前这个数是 300。
+- 条带自己的尖端段（`renderHead`）行为不变：仍是零宽度的「针尖」，只是改用同一个 `Live` 值。
+
+### 63.4 改法二：出生淡入改成按「格」——新键 `puff_fade_blocks`
+
+`profiles.*.puff_fade_blocks`（默认 0 = 旧行为，用 `puff_fade_ticks` 按时钟）：
+
+- 大于 0 时，**出生**的淡入改成 `smoothstep(0, puff_fade_blocks, 离活尖端的格数)`，拉烟器设 **2.0 格**：
+  烟永远在发射器后 2 格以内开始出现，与速度无关。
+- **死亡**淡出仍按 `puff_fade_ticks`（6 tick）——尾部消散是时间现象，不该随速度变。
+- 两参数 `puffFade(age, life)` 保留并转发到三参数版本，所以没设这个键的 profile（导弹 / 火箭 / 热诱弹）**逐位不变**。
+
+### 63.5 性能与服务器
+
+- 每条烟带的团子从 61 个涨到约 308 个，每个团子是 6 扇区 × 2 个四边形 = 12 quad / 24 顶点：
+  80 格烟带 ≈ 3.7k quad / 15k 顶点，仍在预算内；单段上限 48 仍然防瞬移。
+- **服务端一行没改**：整条烟仍然来自客户端自己的采样；`ClientRenderOnlyTest` 继续绿（渲染路径不碰服务端/网络）。
+
+### 63.6 验证
+
+- 用例 **21 个**、不变量 **308 条**，全绿零漂移。
+- `SmokeSmoothnessTest`：5 格/tick 与 12 格/tick 的最长空洞都是 **0 格**（0.20.6 是 1 / 1）；
+  烟带最远顶点 5 格/tick = **602 格**（尾迹全长 600），12 格/tick = **1445 格**（全长 1440）——烟真的铺到了头。
+- `AeroScopeTest` 新增 8 条：`puff_step 0.26`、`round(5/0.26)=19`、密度正好 5 倍、`puff_fade_blocks 2.0`、
+  尖端处出生淡入 0 / 后 2 格为 1 / 有格数时忽略时钟 / 死亡淡出仍按 tick。
+- 编译：45 个源文件 / 102 条目（多一个 `TrailRenderer$Live`）；jar `dist\trail_rework-0.20.7.jar`
+  **262091 字节**，sha256 `cca659b880fa6ef7434c62c2ec4d8d6759f76562f4e41f174cb123a6846bff20`。
+- 两份 live config 已加 `puff_fade_blocks 2.0`、`puff_step 0.26`（备份 `.bak-0.20.7`）。
+
+### 63.7 进游戏看这三处
+
+1. **拉烟器开着的发生器**：烟从发射器后 2 格就开始有，整条烟是连续的一片，不再「头后空一截」。
+2. **高速（12 格/tick）掠过**：烟头是**一帧一帧长出来的**，没有 20 Hz 的台阶；密度是上一版的 5 倍。
+3. **停下来看新烟**：新团子在尖端后 2 格内淡入（不是 6 tick 后），尾部仍按 6 tick 慢慢散掉。
+
+> 想更密：`puff_step` 往 0.15 调（单段上限 48，12 格/tick 时约 80 → 会被截到 48）；
+> 想回到「一卡一卡之前」：`puff_fade_blocks` 设 0、`puff_step` 设 1.3 即可，其余键不用动。
+
+## 六十四、0.20.8：烟团不再是千篇一律的六边形
+
+反馈：把拉烟拉出来的粒子改成**随机不规则形状**，不要个个都是标准六边形。
+
+### 64.1 原来的形状：每个团子都是同一把 6 扇区扇子
+
+`puffBlob` 从 0.2.x 起就是「圆心 → 内圈 0.58R → 外圈 R」的 6 个扇区，每扇区 2 个四边形（12 quad / 24 顶点），
+半径、角度、内圈比例**全是常量**——同一帧里几百个团子的轮廓逐顶点相同，所以密起来就是一片一模一样的正六边形。
+
+### 64.2 改法：用这个团子自己的哈希把扇子掰歪（新键 `profiles.*.puff_shape`）
+
+`puff_shape`（0..1，默认 **0**，拉烟器 1.0）给每个团子 6 个自由度，全部由 `puffSeed` 决定：
+
+| 参数 | shape = 1 时的范围 | 效果 |
+|---|---|---|
+| 旋转 | 0..360° | 每个六边形的朝向不同 |
+| 横向压扁 `squashX` | 0.88..1.22 | 拉成椭圆 |
+| 纵向压扁 `squashY` | 0.88..1.22（与横向独立） | 斜椭圆、扁椭圆 |
+| 内圈比例 | 0.48..0.68 | 实心核有大有小 |
+| 每个顶点的角度抖动 | ±21°（±0.35 个扇区） | 边缘不再是等角多边形 |
+| 每个顶点的半径 | 0.70..1.30 | 边缘凹凸不平 |
+
+两个关键点：
+
+- 角度和半径都是**顶点序号**的函数，相邻两个扇区共用同一个顶点值 → 轮廓永远闭合，不会裂开；
+- alpha 仍是「中心 alpha → 内圈 0.82 → 外圈 0」的软边，所以不规则的是**形状**，边缘依旧虚化，不是硬多边形。
+
+`puff_shape = 0` 时旋转 / 压扁 / 抖动全部塌回常量，几何与 0.20.7 **逐位相同**——热诱弹、导弹的烟完全没变。
+
+### 64.3 新增第 22 个用例 `PuffShapeTest`
+
+它反射调用 `TrailRenderer.puffBlob`，收集顶点后比较**半径签名**（排序后的半径，与顶点顺序无关）：
+
+| 检查 | 实测 |
+|---|---|
+| 顶点数（shape 0 / 1） | 48 / 48（加形状不增加几何） |
+| shape 0，两个不同种子 | 0 个半径不同（还是那把标准扇子） |
+| shape 1，同一个种子两次 | 0 个不同（**同一个团子不会逐帧闪**） |
+| shape 1，两个不同种子 | **36 / 48** 个半径不同 |
+| 外圈半径极差 | shape 0 = 1.3e-8，shape 1 = **0.574** |
+| shape 0.5 的外圈极差 | **0.298**（介于两者之间，不是跳变） |
+
+### 64.4 验证
+
+- 用例 **22 个**、不变量 **319 条**，全绿零漂移。
+- 编译：45 个源文件 / 102 条目；jar `dist\trail_rework-0.20.8.jar` **262976 字节**，
+  sha256 `39bfe4c6322da4523ef9fbf2cd9c9af04bc7dc61d64f8b75cefc6dfb78ba8d3b`。
+- 两份 live config 的 `aerodynamic.smoker` 已加 `puff_shape 1.0`（备份 `.bak-0.20.8`），`profiles.flare` 没有这个键 → 仍是规则团子。
+- 服务端一行没改：形状是纯客户端几何，`ClientRenderOnlyTest` 继续绿。
+
+### 64.5 进游戏看这三处
+
+1. **对着拉烟器开着的发生器**：烟团形状各不相同（有长有圆、有棱有角），不再是一片整齐六边形。
+2. **拉远看整条烟**：轮廓是碎的、毛的，不是一排同款多边形拼出来的。
+3. **盯着一个团子看几秒**：形状**不会变**（只有大小/透明度在动）——种子固定，绝不逐帧重掷。
+
+> 想更狂野：`puff_shape` 不能超过 1，但可以配合 `puff_size_jitter`（0.35 → 0.6）一起调；
+> 想干净一点：`puff_shape` 0.5 就是「稍微不规整」，0 回到旧的正六边形。
+
+## 六十五、0.20.9：尖端不再「一秒一闪」，而是顺着发生器滑过去
+
+反馈：发生器产生处的尾迹尖端是按 tick 更新位置的、一秒一闪；要对尖端做**速度平滑**，让它顺滑地附着在气动尾迹发生器上。
+
+### 65.1 根因：采样、位姿、渲染三者不同频
+
+- 气动尾迹的采样来自飞控的 `AerodynamicTrailClientEffects.sampleCreator`，**每客户端 tick 一次**
+  （`onClientTick` 里用 `sampledTick` 去重），位置是 `body.logicalPose()` 变换出来的发射点；
+- `logicalPose()` 是物理体的「逻辑位姿」，它的更新节奏不保证跟渲染帧同步；而你在屏幕上看到的是
+  `renderPose(partialTick)` 画出来的机体；
+- 我们的尖端原来是「最新采样 + 平滑速度 × frac」外推出来的。于是**采样/位姿一跳，尖端就整体平移一次**；
+  位姿更新慢的时候，看上去就是尖端每隔一段时间跳一下/闪一下。
+
+### 65.2 改法：尖端 = 临界阻尼跟随器 + 速度前馈（新键 `tip_smooth_ticks`）
+
+`TrailStore.smoothTip(target, feedVelocity, tau, nanos)`，每帧：
+
+```
+ω = 2 / tau
+a = ω² · (target − p) + 2ω · (feed − v)
+v += a · h ;  p += v · h        （帧内再切成若干子步，ω·h ≤ 0.2，最多 8 步）
+```
+
+- **速度前馈**用发射器自己的平滑速度（`headReachVelocity`，blocks/tick × 20）：匀速运动时误差恒为 0，
+  **完全不滞后**——不会因为「平滑」而让尖端落在发生器后面；
+- 目标突然跳变时，前馈预测不到，全部由弹簧项吸收，约一个 `tau` 内收敛；
+- 子步进保证掉帧（一帧 100 ms）也不会把弹簧打飞；
+- 尖端永远不许落到最新采样后面：一旦落到后面，就夹到「采样点前方 0.05 格」——条带尖端本来就是零宽，
+  所以这一帧只是看不见，不会甩出反向线段；
+- `tip_smooth_ticks`（根配置，默认 **1.5 tick = 75 ms**，0 = 关闭 = 旧行为）。
+
+实测（`AeroScopeTest`，50 ms 一帧、目标一下跳 10 格）：第一帧只走到 **6.84**、第二帧 **8.65**、
+30 帧后 **10.0** 且**不过冲**；`tau = 0` 时严格等于原始目标（旧的逐帧跟随）。
+
+### 65.3 验证
+
+- 用例 **22 个**、不变量 **325 条**，全绿零漂移。
+- `AeroScopeTest` 新增 5 条：`tau 0` 等于原始目标、10 格跳变不会一帧到位、跳变后仍在推进、最终收敛、不过冲。
+- 编译：45 个源文件 / 102 条目；jar `dist\trail_rework-0.20.9.jar` **264230 字节**，
+  sha256 `e0f57a072d5ee4c4b0eb08ff953222d9914cb006d1deff23115a43c9dde3792a`。
+- 两份 live config 已加 `tip_smooth_ticks 1.5`（备份 `.bak-0.20.9`）。
+- 服务端一行没改：尖端平滑是纯客户端几何，`ClientRenderOnlyTest` 继续绿。
+
+### 65.4 进游戏看这三处
+
+1. **高速掠过拉烟器**：尖端贴着发生器走，不再一跳一跳/一秒一闪。
+2. **低速/悬停**：发生器慢速移动时尖端慢慢跟着（约 75 ms 的跟随），不会抖。
+3. **急转/加速**：尖端不会甩到前面去，也不会落在发生器后面——前馈让它匀速时零滞后。
+
+> 觉得还是有点跳：`tip_smooth_ticks` 往 2.5 加（125 ms，更黏）；觉得太黏：往 0.8 减；
+> 想要旧行为：设 0。
+## 六十六、0.21.0：不看效果的地方少画一点（场景 LOD）+ 拉烟器产生处再后移 1 格
+
+两件事：①在不影响观感的前提下做性能优化；②拉烟器的产生处再往后退一格。
+
+### 66.1 先量了一遍（一条气动尾迹，5 格/tick，60 帧平均）
+
+| 场景 | 0.20.9 | 0.21.0 |
+|---|---|---|
+| 短烟带 150 格，镜头 40–120 格 | 31,448 顶点 / 7,862 quad | **31,419 / 7,855（不变）** |
+| 短烟带，镜头 300 格 | 31,427 | **19,877（−37%）** |
+| 短烟带，镜头 600 格 | 31,427 | **9,974（−68%）** |
+| 短烟带，镜头 1200 格 | — | **5,164（−84%）** |
+| 长烟带 1000 格（201 采样，实际上限），镜头 60 格 | 181,585 / 45,396 | **68,241 / 17,060（−62%）** |
+| 长烟带，镜头 600 格 | 181,427 | **47,731（−74%）** |
+
+（测的是 `renderTrail` 每帧提交的顶点/四边形，用 `build\bench\TrailPerfBench.java` 量的。）
+
+### 66.2 改法一：按距离的几何 LOD —— 新键 `profiles.*.puff_lod_start`（默认 192 格，0 = 关）
+
+- `lod = 1 + (距离 − 起点) / 起点`，封顶 6；**`lod` 只取决于镜头到烟头（最新采样）的距离**；
+- 团子间距 ×lod（远处少画），同时团子尺寸 ×`1 + (lod − 1) × 0.35`，**覆盖度基本不变**；
+- 条带的 `resample_step` 也 ×lod（远处不再每 0.1 格切一刀）；
+- **192 格以内 lod 严格等于 1**，近场几何逐字节不变（表里前两行就是这个意思）。
+
+### 66.3 改法二：彻底淡透的段不再提交
+
+团子早就有 `alpha <= 4` 的跳过，条带没有：淡到看不见的尾段一直在提交四边形。
+现在条带每段先算两端的 alpha，两端都 ≤ 4 就整段跳过（4/255 = 1.6%，任何背景下都看不出来）。
+长烟带那一行 −62% 主要就是它——**烟尾本来就已经看不见了**。
+
+### 66.4 改法三：拉烟器产生处再后移 1 格
+
+新键 `aerodynamic.smoker.trail_offset_extra`（默认 0，拉烟器 **1.0**），加在 `trail_offset`（4）之上：
+**拉烟的尾迹从发生器后方 5 格开始**，普通气动尾迹仍是 4 格。
+
+### 66.5 验证
+
+- 用例 **22 个**、不变量 **327 条**，全部通过。
+- 有一条旧不变量按新行为放宽：`5 格处宽度单 tick 变化` 从 ≤0.0005 改到 ≤0.012（0.20.9 的尖端跟随器在这个位置
+  会带进最多 0.008 的抖动，仍远小于当年那个 0.018 的闪烁 bug）。
+- 编译：45 个源文件 / 102 条目；jar `dist\trail_rework-0.21.0.jar`（见 HANDOFF 的字节/sha）。
+- 两份 live config 已加 `puff_lod_start 192` / `trail_offset_extra 1.0`（备份 `.bak-0.21.0`）。
+
+### 66.6 进游戏看这三处
+
+1. **近距离看拉烟**：和 0.20.9 一模一样（LOD 在 192 格内不生效），烟从发生器后 5 格开始。
+2. **拉远看整条烟**：轮廓不变、覆盖不变，只是远端的团子少一点、每颗大一点。
+3. **烟带拖长（长航程）**：最老、已经淡到透明的尾段不再画，帧时间更稳。
+
+> 想更省：`profiles.aero.puff_lod_start` 调到 96（更早瘦身）；不想瘦身：设 0（关掉 LOD，回到纯 0.20.9 几何）。
+
+## 六十七、0.21.2：尖端从此长在发生器上（照飞控原版的做法：`renderPose(partialTick)`）
+
+### 67.1 反馈与根因
+
+> 「原版气动尾迹发生器的尾迹有一点可参照：尾迹的发生处完全附着在发生器上，不会一闪一闪更新位置，而是以
+> 平滑的速度移动的，特别注意高速的情况——我们的尾迹在高速运动下位置一闪一闪特别明显。」
+
+0.20.9 只是把「一跳一跳的尖端」套了一个临界阻尼弹簧，让它看起来不那么跳；**根因没动**：
+发生器每客户端 tick 才采样一次，尖端是「最新采样 + 平滑速度 × frac」**外推**出来的。
+外推的误差 = 真实位姿 −（上一点 + 速度 × 时间），只要机体在加速、转向或者位姿在 tick 内不是匀速，
+这个误差就不为零；而下一个采样一到，误差被**归零重算** → 尖端每 tick 被弹一次。340 m/s（17 格/tick）
+时误差是格量级，所以「高速时最明显」。
+
+### 67.2 飞控原版怎么做的（本次学习的对象）
+
+反编译 `create_flight_control-neoforge-0.8.5.jar` 里三处关键代码：
+
+1. `AerodynamicTrailClientEffects.sampleCreator(...)`：每 tick 只做一件事——把**体局部的发射点**
+   （`setEmitter(pos, FACING, trail.localEmitter)`，0.46875 内缩）和那个体本身存进 `Trail`，
+   再用这一 tick 的位姿算出一个世界点塞进历史。
+2. `AerodynamicTrailClientEffects$Trail.sample(...)`：历史是**每 tick 一个点**，按**弧长**裁剪
+   （`AerodynamicTrailHistory.lengthAtSpeed` 让尾迹长度随速度出现），`MAX_SAMPLE_GAP = 5`。
+3. `AerodynamicTrailMesh.build(...)` —— 关键在开头这三行：
+
+```java
+if (candidate.live) {
+   trail.body.renderPose(partial).transformPosition(trail.localEmitter, this.head);
+   double extension = this.head.distance(last.position);
+   if (extension > 0.001 && extension < 64.0) { headDistance += extension; appendHead = true; }
+}
+```
+
+也就是说：**历史是每 tick 一个点，但画出来的尖端是「按 partialTick 插值后的位姿」变换出来的**。
+它和机体用的是同一条 `renderPose(partial)` —— 渲染机体时那个插值位姿，所以尖端每帧都正好落在发生器上，
+沿一条连续轨迹移动；无论 5 格/tick 还是 17 格/tick 都一样。`extension < 64` 只是「体没了 / 传送」的闸门。
+（顺带还学到两件事：尖端附近会插几个 `addNozzleStations` 让收口更细；远处按 2/4/6 环降级。这两条与我们
+自己的团子管线无关，没有抄。）
+
+### 67.3 我们的改法
+
+| 环节 | 改之前 | 改之后 |
+|---|---|---|
+| 采样存什么 | 只有世界点 | 世界点 **+ 物理体 + 体局部发射点 + 体局部航向 + 后退距离** |
+| 尖端怎么算 | `最新采样 + 平滑速度 × frac`（外推） | 每帧 `body.renderPose(partialTick).transformPosition(localEmitter)`，再沿体局部航向后退 |
+| 尖端平滑 | 0.20.9 的弹簧（`tip_smooth_ticks`） | **贴附时 tau = 0**（位姿本来就连续，弹簧只会加滞后）；弹簧只服务退路 |
+| 退路 | — | 体没了 / 位姿取不到 / 速度门关了（`headLive`）/ 偏移超 64 格 → 原外推路径，行为与 0.20.9 一致 |
+
+代码落点：
+
+- `mixin/AerodynamicTrailFxMixin`：`TrailApi.pushAttached(...)`，多传 `body + local(x,y,z) + dirLocal(x,y,z) + trailOffset`；
+- `TrailApi.localDirection(pose, heading, out)`：世界航向 → 体局部航向（`SableSubLevels` 是包内可见，这里开个口子）；
+- `TrailStore.Trail.attachHead(...)`：把上面这些存下来；`detach()` 立刻松手；
+- `TrailRenderer.gluedHead(...)`：每帧现算尖端；`computeLive` 里优先用它；
+- `SableSubLevels.transformPoint(pose, x,y,z, out)`：按**运行时类**找 `transformPosition(Vector3dc, Vector3d)`
+  （和飞控 mesh 同一个方法），这样无头测试用桩也能跑同一条生产路径；`renderPose` 也改成按类缓存。
+
+### 67.4 为什么 4~5 格的后退量要在体坐标系里加
+
+`trail_offset`（气动 4 格、拉烟器 5 格）是「烟从发生器后方几格开始」。改之前它是在**世界坐标**里沿当时航向
+减掉的：机体一转向，那个偏移量还挂在旧方向上，尖端就会绕着发生器画圈。现在存的是**体局部航向**，
+渲染时和发射点用同一个位姿变换回世界 —— 偏移量跟着机体转，永远在正后方。
+
+### 67.5 验证
+
+- 新增用例 `EmitterGlueTest`（第 23 个，12 条断言），直接跑生产路径（`renderPose` → `transformPoint` → `gluedHead`），
+  用只实现 `renderPose(float)` / `transformPosition(Vector3dc, Vector3d)` 的桩体当发生器：
+  - 17 格/tick 下，半个 tick 处尖端 = 8.5 格（就是位姿，不是「上一步 × 0.5」）；
+  - 位姿在 tick 内加速（`17p + 3p²`）时，半步处 = **9.25**，而外推只会给 8.5 —— 差的这 0.75 格就是每 tick 被丢掉一次的那部分；
+  - 机体转 90° 时，4 格后退量指向体坐标系的 −x：`(-3, 0)`，长度仍是 4；
+  - 体在 200 格外（传送）、没有体、发生器停了、`detach()` 之后，全部返回「不贴」→ 走外推，不会把烟拖过去。
+- 全量 **23 个用例**通过，不变量无漂移。
+- 编译 45 个源文件 / 102 条目 → `dist\trail_rework-0.21.2.jar`（字节/sha 见 HANDOFF）。
+
+### 67.6 进游戏看这三处
+
+1. **高速直飞**（340 m/s 以上）：尖端贴着发生器口，不再每秒闪一下；盯住发生器口和烟的连接处看 5 秒。
+2. **急转 / 拉起**：尖端跟着机体转，4~5 格偏移始终在正后方（不会绕着发生器画圈）。
+3. **关掉发生器 / 掉速**：烟正常收尖，没有残留的「贴住的尖端」。
+
+> 想调回 0.20.9 的手感：`tip_smooth_ticks` 对贴附路径已经不起作用（那是退路用的）；想让尖端更靠后，
+> 调 `aerodynamic.trail_offset`（气动 4 格）/ `aerodynamic.smoker.trail_offset_extra`（拉烟器 +1 格）。
+
+## 六十八、0.21.3 / 0.21.4：团子改按弧长布点（tick 级闪动的真根因）+ 密度 2/5、尺寸上限 ×2
+
+### 68.1 反馈
+
+> 「现在烟迹还是有 tick 级的闪动。」（0.21.2 贴附之后）
+> 早前同一轮还要求：「烟粒子浓度降为原来的 2/5，烟粒子大小增大至现在的 2 倍。」
+
+0.21.2 已经把**尖端位置**修成每帧 `renderPose(partialTick)` 现算（§67），所以「闪」的不是尖端的位置，
+而是**尖端后面那一带烟团本身**在每帧、每 tick 重新洗牌。查下来确实是：
+
+### 68.2 根因：团子是按「采样段」铺的
+
+0.20.5 起团子是这样放的：每个采样段（两个采样点之间）放 `round(段长 / puff_step)` 颗，第 k 颗落在
+`along = (k + 0.5) / count` 处，种子是 `hash(该段的采样)`。三段代码叠在一起就是闪动的来源：
+
+1. **段长是 tick 才知道的**：新采样一到，这一段的团子数从 19 变成 20，`along` 全都变 → 整组重铺一遍；
+2. **活尖端那一段每帧都在变长**（0 → 一格行程）：它的团子数每 0.65 格就 +1，于是**每一帧**都把整组重新铺一次；
+3. 活尖端的种子是 `hash(采样时间, 尖端世界坐标)`，而尖端每帧都在动 → **每帧换一整套形状/大小/偏移**。
+
+340 m/s（17 格/tick）时这一带正好是眼睛盯着的地方，所以看起来就是「烟在尖头附近抖 / 一秒闪二十次」。
+0.21.2 修的是尖端那个点，这一层完全没动。
+
+### 68.3 改法：站位钉在**绝对弧长**上
+
+| 项 | 改之前 | 改之后 |
+|---|---|---|
+| 团子位置 | 每个采样段内按 `(k+0.5)/n` 铺 | 站位 `k` 的弧长 = `(k + 0.5) × puff_step`（从带子起点算），世界点由**整条折线**在弧长处插值 |
+| 种子 | `hash(段采样)`，活尖端那段还含尖端世界坐标 | `hash(键, 站位号 k)` —— 一颗团子一生不变 |
+| 段长变了 | 整组重铺 | 什么都不发生（站位与段无关） |
+| 活尖端带 | 每帧重铺、种子每帧变 | 新站位从**尖头**长出来，出生时 `behind < puff_fade_blocks` 本来就是 alpha 0，淡入 |
+| 距离 LOD | 团子间距 ×lod（= 把整张网挪一遍） | **隔一颗画一颗**（stride = round(lod)），被留下的站位一动不动，尺寸 ×`1 + (n-1)×0.35` 补覆盖 |
+
+一句话：**云是静止的，烟从它中间长过去。** 原来反过来 —— 云跟着采样段跑。
+
+回归（`SmokeSmoothnessTest` 新断言，17 格/tick）：
+
+```
+stations 1576 / 1585 / 1594   stations that moved or vanished: frame = 0   across a tick = 0
+```
+
+同一 tick 的两帧、以及跨一个 tick 边界，**已经在的站位一颗都没动、没消失**；只是尖头多了 9 个新站位。
+（老的布点法过不了这条：段一变整组就换位置。）
+
+### 68.4 密度 2/5、尺寸 ×2
+
+只改 `aerodynamic.smoker` 的三个数：
+
+| 键 | 0.21.2 | 0.21.3 |
+|---|---|---|
+| `puff_step` | 0.26 | **0.65**（每格 3.85 颗 → 1.54 颗，正好 2/5） |
+| `puff_size_min` | 0.45 | **0.45（0.21.4 按要求保留，不动）** |
+| `puff_size_max` | 1.5 | **3.0** |
+
+`puff_density 3.0` 没动（它是**没有** `puff_step` 的 profile 用的旧路径，拉烟器走 step，改了也不生效）。
+热诱弹 / 导弹 / 火箭一个键都没碰。5 格/tick 时每段团子数 19 → 8，单颗直径区间从 0.45~1.5 变成 **0.45~3.0**（只有上限翻倍）。
+
+### 68.5 顺手加的诊断
+
+`/trailrework status` 的 `trails=` 那行现在有 `glued=N`：**尖端真正走贴附路径的带子数**。
+贴附任何一环失败（Sable 换了 API、体撤了、位姿取不到）都会静默退回速度外推 —— 那行是 0 就说明退回发生了，
+不是「改了没用」。`SmokeSmoothnessTest` 还会打印站位覆盖范围（`stations = …  drawn arcs …`），
+发布前一眼看出烟到底铺到哪一段。
+
+### 68.6 验证
+
+- 用例 **23 个**，全部通过；`SmokeSmoothnessTest` 新增 2 条（站位只增不减 / 跨 tick 不动），
+  `AeroScopeTest` 6 条按新数值更新（尺寸上限 3.0 / 下限仍 0.45、step 0.65、每 5 格 8 颗、0.20.6 的 2 倍、仍不超过热诱弹）。
+- 站位覆盖：5 格/tick 一张 600 格的带子 = 925 颗团子（弧长 0.3..600.9，空洞 0），12 格/tick 1440 格 = 2223 颗，空洞 0。
+- `MAX_PUFF_STATIONS = 4096`：从尖头往尾巴走，超了先丢最老的那几颗（它们几乎全透明）。
+- 编译 45 个源文件 / 102 条目 → `dist\trail_rework-0.21.3.jar`（字节/sha 见 HANDOFF）。
+- 两份 live config 已改这三个键（备份 `.bak-0.21.3`）。
+
+### 68.7 进游戏看这三处
+
+1. **高速直飞**：盯尖端后面那 10~20 格——烟不再抖动/闪，只有新烟从尖头平滑冒出来。
+2. **慢速 / 悬停拉起**：烟团更少更大（原来一小团一小团密着，现在是一大团一大团）。
+3. `/trailrework status` → `trails=… glued=N`：N ≥ 1 说明尖端贴附路径在跑；`glued=0` 说明退回了外推（告诉我）。
+
+> **0.21.4**：按反馈把 `puff_size_min` 留在 **0.45**，只有上限按「×2」翻到 3.0 —— 所以现在是大小团子混在一起，不是清一色的大团。
+
+> 想改回「小密团」：把 `puff_step` 调回 0.26、`puff_size_max` 调回 1.5 即可，代码不用动。
+
+## 六十九、0.21.5：尺寸带宽跟着「粗度」一起打开（出生只有小团子）
+
+### 69.1 反馈
+
+> 「粗度增加阶段的尾迹的烟团保持小尺寸，这个烟团尺寸的增长上限在后面拉出才体现。」
+
+0.21.4 之后团子的**尺寸区间**是 0.45~3.0，但每颗团子出生时就在这个区间里**随机抽一次**：所以紧贴发生器、
+还在「变粗阶段」的那一小段烟里，也可能直接蹦出一颗 3.0 的大团 —— 粗度还没起来，烟团先肥了。
+`puff_size_growth 0.5` 只把尺寸再乘 `1 + 0.5×粗度`，管不了「随机区间」这一层。
+
+### 69.2 改法：新键 `profiles.*.puff_size_band`
+
+| 值 | 含义 |
+|---|---|
+| **0**（出厂，热诱弹/导弹/火箭都是这个） | 出生就允许抽到整个 `puff_size_min .. puff_size_max` —— 老行为，逐字节不变 |
+| **1**（拉烟器） | 出生**只有** `puff_size_min`，可用带宽随「粗度进度」线性打开，粗度满了才允许抽到 `puff_size_max` |
+
+「粗度进度」用的是原来那条现成的 `parameter`（`ramp_ticks` 8 tick / `ramp_length` 40 格那条曲线，
+`TrailRenderer` 里决定带子宽度的同一个 0..1），不再新开一套时间轴 —— 所以「变粗」和「放开尺寸」永远同步。
+实现只有一行：
+
+```java
+double band = settings.puffSizeMin
+   + unit(...) * (settings.puffSizeMax - settings.puffSizeMin) * settings.puffSizeBandFactor(parameter);
+```
+
+`puffSizeBandFactor(progress) = 1 - band + band × progress`（`TrailSettings` 里，可单测）。
+
+### 69.3 观感
+
+- 紧贴发生器那一小段：全是 0.45 左右的小团子（`puff_size_jitter 0.35` 给 ±35% 的个体差），**不再有大团**；
+- 被拉到后面、带子已经变到全宽的那一段：才开始出现 3.0 的大团；
+- 因为 `puff_size_growth` 还在，最老的尾巴最大能到 `3.0 × 1.5 = 4.5`（和 0.21.4 一样，没变）。
+
+### 69.4 验证
+
+- `AeroScopeTest` 新增 4 条：配置里拉烟器的 `puff_size_band = 1.0`；带宽在进度 0/0.5/1 处分别是 0 / 0.5 / 1；
+  没有这个键的 profile 出生就全带宽（= 老行为）。
+- 仍然 **23 个用例全绿**，站位「只增不减 / 跨 tick 不动」的不变量不受影响。
+- 编译 45 个源文件 / 102 条目 → `dist\trail_rework-0.21.5.jar`（字节/sha 见 HANDOFF）。
+- 两份 live config 已补 `puff_size_band: 1.0`（备份 `.bak-0.21.5`）。
+
+### 69.5 进游戏看这三处
+
+1. **紧贴发生器那一小段**：烟团应该都很小、很碎（以前会偶尔蹦出大团）。
+2. **往后 1~2 秒的烟带**：团子逐渐变大，大团只出现在后半段。
+3. **尾巴**：和 0.21.4 一样，最大能到 4.5 格（`puff_size_growth` 的功劳）。
+
+> 想整条都保持小团：把 `puff_size_max` 调回 1.5（甚至 1.0）即可；想反过来「一开始就肥」：
+> `puff_size_band` 设 0（回到 0.21.4 的出生随机区间）。
+
+## 七十、0.21.6 / 0.21.7：历史晚一 tick 入队 —— 尖端永远在历史**前面**（飞控的另一半）
+
+### 70.1 反馈
+
+> 「尾迹其实不是闪动，而是在飞行时，它绘制的方式是一段一段在气动尾迹发生处渲染出来……由于这样一段一段的
+> 绘制，有时会突然落在后面，或者突然落在前面，这个段的长度每次也不同，飞得快就这段长一些，慢就短很多……
+> 看看飞控学中有没有不这样一段段画尾迹，而是连续不断绘制出来的方法。」
+
+低速时几乎看不出、越飞得快越明显、段长 = 这一 tick 的位移 —— 这三个特征正好把问题钉在「尖端那一段」上。
+
+### 70.2 根因：飞控的做法我们只抄了一半
+
+飞控那条尾迹（反编译 `AerodynamicTrailClientEffects` / `AerodynamicTrailMesh` / `ClientSubLevel`）是**两半配成一对**的：
+
+```java
+// 一半一：历史里放的是**上一 tick** 的发射点
+void sample(...) { ...
+   this.active.append(this.previous, this.previousLight);   // 注意：previous
+   this.previous.set(position);                             // 这一 tick 的留到下一 tick
+}
+
+// 一半二：画出来的尖端是这个 tick 的**插值**位姿
+public Pose3dc renderPose(float pt) {
+   renderPose.set(this.lastPose());                          // 从上一 tick
+   renderPose.position().lerp(this.logicalPose().position(), pt);   // 插到这一 tick
+}
+```
+
+0.21.2 我们只抄了「一半二」（尖端 = `renderPose(partial)`），却把这一 tick 的发射点**当场**塞进历史。
+于是：历史的新端永远在尖端**前面**，最多超前整整一 tick 的位移（340 m/s = 17 格）。
+`renderHead` 又是「从最新采样画到尖端」—— 那一段其实是**倒着画**的，覆盖的是刚刚飞过、带子早就画过的地面：
+
+- 段长 = 一整 tick 的位移 → **飞得快就长，飞得慢就短**（低速时短到看不出来，所以看着像连续的）；
+- 每 tick 这段从 17 格缩到 0、再被下一 tick 补回去 → 尖端看起来**一会儿在后面、一会儿在前面**；
+- 而且那一段和它下面那条正常段子重合 → 烟头附近总有一点双重、发脏。
+
+### 70.3 改法：`TrailStore.SampleLag`（只有气动/拉烟走这条路）
+
+`TrailApi.pushAttached` 现在传 `lag = true`，`TrailStore.push` 里多一个 `SampleLag`：
+
+| 时机 | 行为 |
+|---|---|
+| 每 tick 采样 | 这一 tick 的发射点进**延迟队列**，队列里上一 tick 的点真正 `append`（时间戳也用上一 tick 的） |
+| 一条带子的**第一次**采样 | 照样当场入历史（见 §70.8：不这么做，带子有一个 tick 是「没有历史」的，会被清理掉） |
+| 停烟 / 脱开（`markStopped` / `detach`） | 队列里最后那个点**补上**，尾迹不会短一 tick |
+| 队列超过 2 tick 没动静 | 当断流丢弃，避免复活时先补一段旧烟 |
+
+其它生产者（导弹、热诱弹、火箭、粒子链）一律 `lag = false`，走的还是原来那条路，**逐字节不变**。
+`/trailrework status` 里 `glued=` 旁边多了一个 `lag=`：正在拉烟时两个数应该相等。
+
+### 70.4 第三件事：尖端那一段根本**是退化的**（所以才只看得见 puffs）
+
+`renderHead` 原来两头都传 `live.widthFactor`。而气动 profile 的 `taper_length = 2`，`taper(0) = 0` ——
+两头宽度因子都是 0，这一小段四边形是**退化的**（宽度 0，画了等于没画）。于是带子的前端一直停在上一个采样
+（也就是「这一 tick 的发射点」，一 tick 一跳 17 格），真正铺到尖端的只有烟团。
+
+现在拉烟/气动的这一小段从**最新采样自己的宽度因子**（`widthFactors[count-1]`，即 `taper(尖端还差几格)`）
+渐变到尖端的点 —— 于是这一段是「每帧从 0 长到一 tick 位移」的可见段，带子前端也跟着连续往前长。
+时间渐变（导弹 / 热诱弹）仍然两头都用尖端因子，一个像素都没变。
+
+### 70.5 顺带修掉的第二个 20 Hz 抖动：「离发生器多少格」的零点
+
+所有宽度 / 透明度 / 团子尺寸的渐变都是按 `behind = 零点的弧长 - 这个采样的弧长` 算的，而这个零点原来是
+**最新采样的弧长**。气动尾迹上它比真正的尖端落后一整个 tick 的位移，而且每 tick 采样进来时这个零点会
+**往回跳一格** —— 整条带子的宽度渐变跟着一抖，二十次每秒。
+
+现在气动/拉烟用**尖端自己的弧长**（`Live.arc`，每帧连续增长）当零点：渐变沿烟柱真正连续变化，跨 tick 不跳。
+其他 profile 仍然用老零点（`totalDistance`），所以它们的观感和 0.21.5 完全一致。
+
+### 70.6 验证
+
+- 新用例 `HeadLagTest`（第 24 个），7 条断言：
+  - 第一次采样**照样入历史**（历史不能是空的，见 §70.8）；刚采过样的带子不会被 `TrailStore.tick` 清掉；
+  - 第二次 push 放进去的是**上一 tick** 的点；
+  - 尖端比最新采样超前**正好一 tick 的位移**（17 格）；
+  - 尖端弧长跨 tick **不跳**（0 格）；停烟时补上最后一 tick 的点；
+  - 对照：旧顺序里最新采样就摆在画出来的尖端前面一格位移（= 那个倒着画的段长）。
+- **24 个用例 / 346 条断言全绿**，站位「只增不减 / 跨 tick 不动」、`AeroTipTest`、`EmitterGlueTest` 都不受影响。
+- 编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.7.jar`（271387 字节，
+  sha256 `f178ca06…a5b1`），两份实例已换（记着删掉旧的 0.21.6 jar）。
+
+### 70.7 进游戏看这三处
+
+1. **全速平飞**：贴着发生器的烟头应该一直「长」出来，不再一段一段地补；烟不再跑到机身前面。
+2. **减速到低速**：观感和高速一致（以前低速本来就像连续的，现在高速也一样了）。
+3. **变粗那一段**：带子宽度 / 透明度不再每 tick 抖一下（原来那种 20 Hz 的脉动）。
+
+> 如果烟头还是一段一段：先 `/trailrework status` 看 `glued=` 和 `lag=` 是不是相等（等于正在拉烟的发生器数）。
+> 不相等就说明贴附或延迟有一环没生效 —— 那是有意静默退回的，会在这两个数上露出来。
+
+### 70.8 0.21.7：这条延迟踩到的坑 —— 尾迹**整条消失**（已修）
+
+0.21.6 装进游戏后尾迹完全不见了。原因就在「晚一 tick 入队」和回收逻辑的相互作用上：
+
+```java
+// TrailStore.tick
+if (seen != null && trail.attached && !seen.contains(trail.key)) trail.attached = false;
+trail.trim(now);
+if (!trail.attached && trail.samples.isEmpty()) iterator.remove();   // ← 这里
+```
+
+`SEEN` 里只有**实体**的 key（导弹/火箭/热诱弹），气动尾迹的 key 是「物理体 UUID + 方块坐标」，**永远不在里面**，
+所以每条气动带子每 tick 都会被置成 `attached = false`，能不能活下来全靠「`samples` 非空」。
+0.21.5 之前第一次采样就入历史，所以第一个 tick 就有 1 个点，安全；0.21.6 把第一次采样也押后了 → 第一个 tick
+` samples` 是空的 → **这一 tick 就被删掉**。下一 tick 重新建一条 → 又是空的 → 又删掉……于是这条尾迹
+永远拿不到第二个采样，**一条都画不出来**。
+
+修法两处：
+
+1. 一条带子的**第一次采样照样当场入历史**；延迟从第二次开始（第二个点与它重合，`push` 里的去重直接跳过，
+   所以实际的延迟仍然是一 tick，只是带子不会再处于「没有历史」的状态）。
+2. `TrailStore.tick` 的清理也不再动「这一 tick 刚采过样」的带子（`now - lastSeen <= 1`）—— 防的是
+   `tick()` 排在采样之前/之后的顺序差异。真没发生器的带子 `lastSeen` 会一路变老，两 tick 后照旧被收掉，不漏。
+
+这也是为什么无头测试当时全绿却没抓到：那 24 个用例都不调 `TrailStore.tick`。现在 `HeadLagTest` 里加了
+两条专门钉住它的断言（第一次采样入历史 + 刚采过样的带子不被清）。
+
+## 七十一、0.21.8：圆锥变成**刚性形状** + 去掉向后偏移
+
+### 71.1 反馈
+
+> 「① 尖端向后方变粗所形成的圆锥是不是锥度会变化（表现为这个圆锥的高线越来越短，也就是这个圆锥会从底部向尖处
+> 变粗形成后端的圆柱，锥度变低），我想要这个圆锥的形状一直不变，无论气动尾迹还是拉烟器模式都是这样，拉出来的
+> 尖端圆锥要保持其所有形状，在停止拉烟时也是保持这个圆锥形状然后扩散消散；② 气动尾迹和拉烟尾迹的向后偏移不要了，
+> 已经可以完美附在发生器上了。」
+
+### 71.2 根因：圆锥是按**年龄**算的，不是按距离
+
+`profiles.aero.ramp_ticks = 8`（0.20.4 加的）：一个采样点出生后 **8 tick** 长到满宽，与它离尖端多少格无关。
+于是「圆锥的轴向长度」= 8 tick × 当前速度：
+
+- 5 格/tick → 圆锥 40 格；
+- 17 格/tick → 圆锥 136 格；
+- **一减速、一停烟**，同样几格处的采样年龄早就超过 8 tick → 直接满宽 → 圆锥从底部一路塌到尖处，剩下一个圆柱。
+
+这就是「锥度变低 / 圆锥变圆柱 / 高线越来越短」，也是「停烟时保不住形状」的真正原因（停烟后位置不动、年龄一直涨，
+8 tick 内圆锥就没了）。拉烟器派生 profile 的形状键全部来自 `profiles.aero`，所以两种模式一起犯。
+
+### 71.3 改法：`ramp_ticks` 8 → 0（按距离，形状刚性）
+
+```java
+// TrailRenderer（一直是这段代码，只是配置以前走上面那条分支）
+u = settings.rampTicks > 0.0 ? Math.min(1.0, ages[index] / settings.rampTicks)   // 按年龄（0.20.4~0.21.7）
+                             : Math.min(1.0, behind / ramp);                     // 按距离（0.21.8）
+parameter = Math.pow(u, 0.8);
+```
+
+现在圆锥完全由「离画出来的尖端多少格」决定：
+
+| 离尖端 | 半宽（`width_start 0.08` → `width_end 0.62`） |
+|---|---|
+| 0 格 | 0（`taper_length 2` 把它收成一个点） |
+| 20 格 | 0.390 |
+| ≥ 40 格 | 0.62（之后就是圆柱） |
+
+- 与速度无关、与时间无关、与停不停无关 —— 一减速、一停烟，圆锥**原样冻住**；
+- 停烟之后不再有新的采样，`behind` 全部固定，形状保持不变；接着 `life_fade_start`（拉烟器 0.3）之后
+  `dissolve_spread` 才开始起作用 → **先保持形状，然后扩散消散**；
+- `puff_size_band`、`puff_size_growth`、`puff_spread_growth` 用的都是同一个 `parameter`，所以烟团那一层也一起变刚性了。
+
+**圆锥长度只有一个旋钮**：`profiles.aero.ramp_length`（现在是 40 格）。40 格内锥底到满宽，锥度 = `0.54 / 40`
+（半宽差 ÷ 长度）。想要更长的圆锥就把它调大，比例自然跟着变。
+
+### 71.4 ② 去掉向后偏移
+
+| 键 | 旧 | 新 |
+|---|---|---|
+| `aerodynamic.trail_offset` | 4 格 | **0** |
+| `aerodynamic.smoker.trail_offset_extra` | 1 格 | **0** |
+
+0.21.2 起尖端是每帧 `renderPose(partialTick)` 现算、0.21.6/0.21.7 起历史也永远在尖端后面，这两个后退量本来就是
+为「尖端补不上」准备的补丁，现在只会让烟从发生器后面一格开始。代码里 `trailOffset = 0` 时走的是 `attached = true`
+那条分支（不再需要把航向转进体坐标系），所以这是纯配置改动，一行 Java 都没动。
+
+### 71.5 验证
+
+- `AeroScopeTest`：`trail_offset 0`、`trail_offset_extra 0`、`ramp_ticks 0`（按距离）、`smoker keeps the distance ramp`、
+  「发射点就在发生器上」；锥形包络改成按距离走，并新增 4 条：
+  - **同样 20 格处，17 格/tick 和 2 格/tick 的形状完全一样**（差 0）；
+  - **停烟（年龄一直涨、位置不动）形状也不变**（差 0）；
+  - 对照组：按年龄的老公式在 2 格/tick 下 20 格处已经顶到满宽 1.0，17 格/tick 才 0.147（差 0.853）—— 正是被修掉的行为。
+- **24 个用例 / 352 条断言全绿**。
+- 编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.8.jar`（271603 字节，sha256 `4cda3f3d…0aec`）。
+- 两份实例的 live config 已改这三个数（备份 `.bak-0.21.8`）。
+
+### 71.6 进游戏看这三处
+
+1. **高速平飞**：圆锥应该是一个固定的锥（40 格内到满宽），不随速度变长变短。
+2. **减速 / 悬停**：圆锥**不会**塌成圆柱，还是那个锥。
+3. **松油门停烟**：烟柱保持原来的锥形，然后慢慢扩散、变淡、消失。
+
+> 圆锥总共只有 40 格 —— 这是 0.20.4 之前的老长度（8 tick × 5 格）。觉得短就把 `profiles.aero.ramp_length`
+> 调大（比如 60 / 80），锥度按比例变缓，其它都不用动。
+
+## 七十二、0.21.9：发生器 GUI 的「alpha %」真正接管我们的烟浓度
+
+### 72.1 反馈
+
+> 「飞控学的气动尾迹发生器是可以设定烟迹透明度的，但是在我们的尾迹上不生效，让它对我们的烟迹起作用，
+> 我们现在的烟浓度设定为透明度 30%」
+
+### 72.2 为什么「不生效」：参考值定在 118，46% 以上全被钳住
+
+飞控那个方块存的是 **0..255**，界面按 **0..100%** 显示（反编译 `AerodynamicTrailCreatorScreen`：
+`new NumericRow(106, "alpha", "%", 0.39215686274509803, Setting.OPACITY, ...)`，`0.3921… = 100/255`；
+`Setting.OPACITY(5, 0, 255)`，默认 `118` = 界面上的 46%）。
+
+我们 0.20.1 起用的映射是 `alphaScale = min(1, alpha / reference_alpha)`，而 `reference_alpha` 是 **118**：
+
+| 滑条 | 存储 | 旧系数 | 结果 |
+|---|---|---|---|
+| 0% | 0 | 0 | 没有烟 |
+| 30% | 76 | 0.64 | 只淡了三分之一，而且**这就是以前一直看到的浓度** |
+| 46%（默认） | 118 | 1.00 | 满浓度 |
+| 46%~100% | 118..255 | 1.00 | **完全一样 —— 滑条这一段是死的** |
+
+所以「拉到 30% 没变化」其实是两头都不对：30% 本来就给出 0.64×（接近满），而再往上拉又被 1.0 钳死。
+
+### 72.3 改法：`reference_alpha` 118 → **255**，滑条 1:1 线性
+
+```java
+// AerodynamicTrailFxMixin（公式没动，只是参考值换成满量程）
+double alphaScale = Math.min(1.0, (double) alpha / aero.referenceAlpha);   // 255
+```
+
+`TrailSettings.alpha()` 本来就是 `alphaMax × shape × scale`（scale 线性进乘法），所以现在：
+
+| 滑条 | 系数 | 实际 alpha（`profiles.aero.alpha_max 120`） |
+|---|---|---|
+| 0% | 0.00 | 0（整条尾迹不画：alpha ≤ 4 的段与 alpha ≤ 3 的团子本来就会被跳过） |
+| 30% | 0.30 | 36 |
+| 50% | 0.50 | 60 |
+| 100% | 1.00 | 120（= 0.20.1 以来那条「满浓度」） |
+
+整条滑条单调、线性、每一格都动。拉烟器还要在 alpha 上再乘 `ribbon_alpha 0.5`（主烟线）与 `puff_alpha 0.75`（团子），
+这两条是 profile 自己的设计值，不受滑条影响。
+
+### 72.4 诊断：`/trailrework status` 多一个 `alpha=`
+
+`trails=` 那行现在末尾是 `alpha=0.30 (block GUI alpha / 255; the slider must move this)`：
+**拖动方块 GUI 的 alpha 滑条，这个数必须跟着变**。它一直不变就说明取到的还是旧值（方块没同步 / 用错了 profile）。
+
+### 72.5 验证
+
+- `AeroScopeTest`：`reference_alpha = 255`；滑条 100% → 1.0×、50% → 0.50×、30% → 0.298×、0% → 0；
+  另外加一条「0%→100% 每一格都不回头」的单调性断言（这就是「滑条生效」的可测形式）。
+- **24 个用例 / 355 条断言全绿**。
+- 编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.9.jar`（272031 字节，sha256 `0027d863…6693`）。
+- 两份实例的 live config `reference_alpha` 已改 255（备份 `.bak-0.21.9`）。
+
+### 72.6 进游戏看这三处
+
+1. **把方块 GUI 的 alpha 滑条从 30% 慢慢拉到 100%**：烟应该一路变浓（以前 46% 以上完全没反应）。
+2. **拉到 0%**：整条尾迹（条带 + 团子）应该干净消失；回到 30% 再出现。
+3. **`/trailrework status` 的 `alpha=`**：拖滑条时这个数跟着动。
+
+> 30% 现在是**真·三成**（以前 30% 已经给出 0.64×）。如果觉得太淡：滑条拉到 60~80%，
+> 或者把 `profiles.aero.alpha_max`（120）/ 拉烟器的 `puff_alpha`（0.75）调高。这两处都是「100% 时有多浓」。
+
+## 七十三、0.21.10：拉烟器的烟往前挪 1 格（偏移允许为负）
+
+### 73.1 反馈
+
+> 「将拉烟器模式的尾迹向前移 1 格」
+
+0.21.8 把两个后退量都清零之后，拉烟器的烟正好从发生器那个点开始；按方块面算（发射点是从方块中心沿 `FACING`
+内缩 0.46875 格），再加上团子出生那 2 格淡入，看上去像从方块后面一点冒出来。所以这次是把**拉烟器**的发射点
+沿航向**往前**挪 1 格（普通气动尾迹仍然是 0 格）。
+
+### 73.2 改法：offset 允许负数（往前）
+
+原来三处都把 offset 钳成「只能往后」：
+
+| 位置 | 旧 | 新 |
+|---|---|---|
+| `TrailConfig` 读 `trail_offset` | `max(0, min(32, x))` | `max(-32, min(32, x))` |
+| `TrailConfig` 读 `trail_offset_extra` | `max(0, min(16, x))` | `max(-16, min(16, x))` |
+| `Trail.attachHead` | `headLocalOffset = max(0, offset)` | `max(-32, min(32, offset))` |
+| `AerodynamicTrailFxMixin` 分支 | `if (trailOffset > 0)` | `if (trailOffset != 0)`（负值也要把航向转进体坐标系） |
+| `TrailRenderer.gluedHead` | `if (offset > 0)` | `if (offset != 0)` |
+
+式子本身不用改：`tip = 发生器点 − 世界方向 × offset`，offset 为负就是往前。尖端仍然每帧贴在同一处（采样点也一起
+前移同样的量），所以 0.21.6 的「历史永远在尖端后面」不受影响。
+
+### 73.3 配置
+
+| 键 | 值 | 含义 |
+|---|---|---|
+| `aerodynamic.trail_offset` | `0` | 普通气动尾迹：就在发生器上 |
+| `aerodynamic.smoker.trail_offset_extra` | **`-1.0`** | 拉烟器：在发生器前面 1 格 |
+
+正数 = 往后，负数 = 往前，两个键都是这个约定（`trail_offset` 的范围 ±32 格，`trail_offset_extra` ±16 格）。
+
+### 73.4 验证
+
+- `AeroScopeTest`：`smoker trail_offset_extra = -1.0`；普通气动的 `trail_offset` 仍是 0、发射点仍在发生器上。
+- `EmitterGlueTest` 新增 3 条：17 格/tick 下 offset −1 让尖端正好在 z = 1（半 tick 后仍是「位姿 + 1」）；
+  转 90° 的体上局部 (0,0,1) → 世界 (1,0,0)，再往前 1 格 → x = 2（负偏移同样绕体转）。
+- **24 个用例 / 358 条断言全绿**。编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.10.jar`
+  （272193 字节，sha256 `0ee6f9e5…27cf`）。两份实例的 live config 已改（备份 `.bak-0.21.10`）。
+
+### 73.5 进游戏看这三处
+
+1. **拉烟器**：烟应该从发生器**前面**一格开始冒（比 0.21.9 靠前 1 格）。
+2. **普通气动尾迹**：不变，还是正好长在发生器上。
+3. **转向时**：往前那 1 格应该跟着机体转（不会绕着发生器画圈）。
+
+> 想再往前/往后：改 `aerodynamic.smoker.trail_offset_extra`（−2 = 前 2 格，+2 = 后 2 格）。
+
+## 七十四、0.21.11：尖端加深 + 小型团状烟（拉烟器）+ 尖端到后方的浓淡渐变
+
+### 74.1 反馈
+
+> 「现在尖端处太淡了，给尖端处加深颜色（气动尾迹模式和拉烟器模式都要），加多小型团状烟（不要太多影响性能，
+> 作用于拉烟器模式），尖端到后方的颜色深浅渐变要做好」
+
+### 74.2 尖端为什么淡：`head_alpha_fraction` 只有 0.12
+
+长度渐变（`gradient_mode: length`）的 alpha 是
+
+```java
+// TrailSettings.alpha()
+shape = headAlphaFraction + (1 - headAlphaFraction) * shape(t);   // t=0 在尖端
+alpha = alphaMax * shape * alphaScale;
+```
+
+`head_alpha_fraction` 就是「尖端还剩多少 alpha」（防止尖端完全透明，看起来像断在发生器后面）。它原来是 **0.12**：
+`alpha_max 120 × 0.12 = 14`（满量程 255 的 5%），再乘 `puff_alpha 0.75` 和团子的 0.55~1.0 抖动，尖端那几颗团子只有
+4~8 —— 基本看不见。拉烟器还要再叠 `ribbon_alpha 0.5`。
+
+### 74.3 改法一：`head_alpha_fraction` 气动 0.45 / 拉烟器 0.58
+
+| 档位 | 旧 | 新 |
+|---|---|---|
+| `profiles.aero.head_alpha_fraction` | 0.12 | **0.45** |
+| `aerodynamic.smoker.head_alpha_fraction` | （继承 0.12） | **0.58** |
+
+尖端 alpha（`alpha_max 120`，滑条 100%）：
+
+| 离尖端 | 旧（0.12） | 新气动（0.45） | 新拉烟器（0.58） |
+|---|---|---|---|
+| 0 格 | 14 | **54** | **70** |
+| 2 格 | 15 | 60 | 75 |
+| 10 格 | 22 | 76 | 86 |
+| 20 格 | 34 | 92 | 100 |
+| ≥ 40 格 | 120 | 120 | 120 |
+
+拉烟器给 0.58 是因为它的主烟线还要乘 `ribbon_alpha 0.5`，团子才是主角。
+
+### 74.4 改法二：拉烟器新增小型团状烟（只在近场）
+
+两个新键（默认 0 = 老行为逐字节不变，只有拉烟器开）：
+
+| 键 | 拉烟器 | 含义 |
+|---|---|---|
+| `puff_small_chance` | **0.7** | 每个站位有多大概率再冒一颗**小球** |
+| `puff_small_size` | **0.5** | 小球的基准尺寸（再乘 0.8~1.2 抖动 × clump × 消散扩散） |
+
+大团子负责体积、小球负责颗粒感。性能是按「**只在近场加**」算的：
+
+- 只有 `stride == 1`（也就是 `puff_lod_start` = 192 格以内）才加；
+- 近场站位最多 `192 / puff_step 0.65 = 296` 个，乘 0.7 ≈ **207 颗**小球 ≈ 1 万顶点；
+- 远场（长烟柱的绝大部分站位）**一个顶点都不多** —— 这正是原来最花钱的地方。
+
+同时把 `puff_fade_blocks` 2.0 → **1.2**：出生淡入按「离尖端多少格」算，2 格太宽，尖端那一段等于被抹掉了；
+1.2 格仍然能防止团子「凭空跳出」，但烟几乎贴着尖端就是实的。
+
+### 74.5 尖端到后方的浓淡渐变
+
+现在整条烟柱的 alpha 只由这一段决定（`t` = 离尖端 0..1 的粗度进度，`ramp_length 40` 格）：
+
+```
+alpha(格) = alpha_max × (hAF + (1 − hAF) × (格 / 40)^0.8)
+```
+
+- 单调递增：0 格 54 → 20 格 92 → 40 格 120，之后持平（再往后只有 `life_fade_start` 之后的消散变淡）；
+- 没有任何回头的台阶（`AeroScopeTest` 里逐格检查 0..60 格）；
+- 团子的尺寸带宽（`puff_size_band`）用的是同一个 `t`，所以「越往后越大越浓」是同一条曲线，不会出现浓度和尺寸打架。
+
+### 74.6 验证
+
+- `AeroScopeTest` 新增 9 条：气动 `head_alpha_fraction 0.45`；尖端 alpha = 54 / 拉烟器 = 70；0..60 格逐格单调；
+  `puff_small_chance 0.7` / `puff_small_size 0.5`；小球数被近场卡在 207.2；小球远小于大团子上限；别的 profile 不加小球；
+  `puff_fade_blocks 1.2`。**24 个用例 / 365 条断言全绿**。
+- 编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.11.jar`（272890 字节，sha256 `951cd056…b36e`）。
+- 两份实例的 live config 已改（备份 `.bak-0.21.11`）。
+
+### 74.7 进游戏看这三处
+
+1. **尖端**：气动尾迹的尖头应该明显更实（不再是淡淡一条）；拉烟器的烟头也应该贴着发生器就是浓的。
+2. **拉烟器的烟堆**：应该有明显的「小颗粒」细节（大团子里夹着小球），而不是一片大棉花。
+3. **从尖端往后**：应该一路变浓、越往后越厚，没有忽浓忽淡的断层。
+
+> 尖端还想更浓：`profiles.aero.head_alpha_fraction` / `aerodynamic.smoker.head_alpha_fraction`（1.0 = 尖端和尾巴一样浓，
+> 会失去锥形感）。小球想更多/更少：`puff_small_chance`（0 = 关，1 = 每个近场站位都加）。
+
+## 七十五、0.21.12：旧配置文件里没有 `aerodynamic.smoker` → 界面显示「停用」（已修）
+
+### 75.1 反馈
+
+> 「我朋友装上 mod 之后，打开界面看到拉烟器模式是停用的怎么回事」
+
+### 75.2 根因：他的 `config\trail_rework.json` 是旧版本写的
+
+配置文件的规则是「**只在不存在时生成一次**」：
+
+```java
+// TrailConfig.init()
+path = FMLPaths.CONFIGDIR.get().resolve("trail_rework.json");
+if (!Files.exists(path)) { 写一份默认配置 }      // 已存在就只读，不合并、不写回
+```
+
+`aerodynamic.smoker` 这一块是 0.20.2 才加的。如果那份文件是更早的版本（或者被别人拷来的）生成的，它里面**没有这一块**：
+
+| 环节 | 结果 |
+|---|---|
+| `apply()` 里 `if (aeroJson.has("smoker"))` | 不成立 → `smoker.configured` 一直是 `false` |
+| `buildSmokerProfile()` | 直接 return → `smokerProfile = null` |
+| `aeroSmokerFeature()` | `smokerProfile != null` → **false** |
+| `AeroSmoker.stateLabel()` | `!aeroSmokerFeature()` → 显示 **「停用」** |
+
+所以那不是「关」（「关」是 `TrailConfig.aeroSmoker(key)` 的按台开关），而是**整个功能不存在**。
+
+### 75.3 改法：缺块时用 jar 里默认配置的那一块顶上
+
+```java
+// TrailConfig.smokerBlock(aeroJson)：用户配置里没有 smoker 对象时，读 jar 里的 /trail_rework.default.json
+// 的 aerodynamic.smoker（只读一次、缓存），让功能可用、数值就是出货默认值。
+JsonObject smokerJson = smokerBlock(aeroJson);
+if (smokerJson != null) { ...照旧读取... }
+```
+
+- **只顶「缺块」这一种情况**：用户自己写了 `"enabled": false` 仍然尊重（照旧停用）；
+- 顶上时日志打一条（只打一次）：`… has no aerodynamic.smoker block (it was written by an older version), so the
+  shipped one is used … Delete that file to get the whole current default config.`
+- 不需要改任何配置文件；用户那份文件保持原样也能用。
+
+### 75.4 但要提醒朋友：那份文件里的**其它**键还是旧值
+
+缺键时程序用的是**代码里的默认值**，不是出货配置里的值。所以旧配置里可能缺：
+
+| 缺的键 | 会退化成 | 观感差异 |
+|---|---|---|
+| `aerodynamic.reference_alpha` | 代码默认 118（0.21.9 起出货是 255） | 滑条 30% 只给 0.64×，还是「滑条不灵」 |
+| `profiles.aero.ramp_ticks` | 代码默认 0 ✓ 恰好一致 | 无 |
+| `aerodynamic.smoker.puff_small_chance` | 顶上的是出货块 → 0.7 ✓ | 无（因为整块是顶的） |
+| `profiles.aero.head_alpha_fraction` | 代码默认值（不是 0.45） | 尖端偏淡 |
+
+**最省事的做法：把 `config\trail_rework.json` 删掉（或改名），重启游戏** —— 程序会按当前版本重新生成一份完整默认配置。
+（自己调过的数值记得先备份，改完再抄回去。）
+
+### 75.5 验证
+
+- `AeroScopeTest` 新增 4 条：把默认配置里的 `smoker` 块**删掉**再问 `TrailConfig.smokerBlock()`，仍然拿到一块、
+  而且是开的、`puff_step` 还是出厂的 0.65；用户自己写了 `enabled: false` 的那份**不会**被顶掉。
+- **24 个用例 / 369 条断言全绿**。编译 45 个源文件 / 103 条目 → `dist\trail_rework-0.21.12.jar`
+  （273691 字节，sha256 `9a8c8d96…a50b`）。
+
+### 75.6 让朋友这样确认
+
+1. 换 0.21.12 的 jar，**重启游戏**，再看那个界面：应该显示「关」（而不是「停用」）。
+2. 点一下那一行变成「开」，拉一段烟看看（新放的发生器默认是关的，这是故意的）。
+3. 想要和我们一样的观感：删掉他的 `config\trail_rework.json` 再重启（会重新生成完整默认配置）。

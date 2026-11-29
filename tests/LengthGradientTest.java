@@ -72,6 +72,9 @@ public final class LengthGradientTest {
       String var0 = Files.readString(configPath(), StandardCharsets.UTF_8);
       TrailSettings var1 = TrailSettings.defaults("aero");
       var1.read(JsonParser.parseString(var0).getAsJsonObject().getAsJsonObject("profiles").getAsJsonObject("aero"));
+      // this test measures the DISTANCE ramp geometry (taper / 40 block profile). 0.20.4 曾把出货配置换成按年龄
+      // （ramp_ticks 8），这里显式钉回按距离；0.21.8 起出货配置本来也是按距离（ramp_ticks 0），AeroScopeTest 覆盖它。
+      var1.rampTicks = 0.0;
       var1.driftHorizontalMin = 0.0;
       var1.driftHorizontalMax = 0.0;
       var1.driftVerticalMin = 0.0;

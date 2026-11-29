@@ -111,22 +111,22 @@ public final class SonicBoomTest {
    private static void coneSize() {
       TrailConfig.SonicBoomSettings settings = new TrailConfig.SonicBoomSettings();
 
-      // 0.8.2：整体缩到 0.75 倍（size_multiplier）
-      report("default size multiplier", settings.sizeMultiplier, 0.75, 1.0e-9);
-
-      // 20 格长的机体：半径 = 20 * 0.26 * 0.75 = 3.9（没碰到上下限）
+      // 0.19.0：出厂云 = 初版云（原版公式，没有任何全局倍率）。
+      // 0.8.2 加过 size_multiplier = 0.75（「形状太大，缩到 0.75 倍」），它是调整器出现之前的补丁，
+      // 0.19.0 连同 forward_offset 一起删掉了 —— 所以下面这些数就是原版粒子云那一条公式的数。
+      // 20 格长的机体：半径 = 20 * 0.26 = 5.2（没碰到上下限）
       double radius = SonicBoom.radiusFor(20.0, settings);
-      report("cone radius for a 20 block body", radius, 3.9, 1.0e-6);
-      report("cone length for that radius", SonicBoom.lengthFor(radius, settings), 3.9 * 0.78, 1.0e-6);
+      report("cone radius for a 20 block body", radius, 5.2, 1.0e-6);
+      report("cone length for that radius", SonicBoom.lengthFor(radius, settings), 5.2 * 0.78, 1.0e-6);
       report("sound volume for a 20 block body", SonicBoom.volumeFor(20.0, settings), 6.8, 1.0e-6);
 
-      // 100 格的巨物：半径夹到 14，再乘 0.75；音量夹到 10
+      // 100 格的巨物：半径夹到 14（不再乘 0.75）；音量夹到 10
       double huge = SonicBoom.radiusFor(100.0, settings);
-      report("cone radius is capped", huge, 14.0 * 0.75, 1.0e-6);
+      report("cone radius is capped", huge, 14.0, 1.0e-6);
       report("sound volume is capped", SonicBoom.volumeFor(100.0, settings), 10.0, 1.0e-6);
 
-      // 1 格的小东西：半径抬到下限 2.5，再乘 0.75
-      report("cone radius has a floor", SonicBoom.radiusFor(1.0, settings), 2.5 * 0.75, 1.0e-6);
+      // 1 格的小东西：半径抬到下限 2.5（不再乘 0.75）
+      report("cone radius has a floor", SonicBoom.radiusFor(1.0, settings), 2.5, 1.0e-6);
 
       // 默认触发阈值必须就是飞控计算机的 340 m/s；判定窗口 0.25 秒
       report("default speed threshold", settings.speedThreshold, 340.0, 1.0e-9);
@@ -134,8 +134,9 @@ public final class SonicBoomTest {
       report("default cone segments", settings.segments, 24.0, 1.0e-9);
       report("default cooldown ticks", settings.cooldownTicks, 40.0, 1.0e-9);
 
-      // 0.8.2 是固定的 4 格前移；0.12.0 把它删了（默认 0，只在调整器里按簇调），这里用显式 4 格验位移公式
-      report("default forward offset", settings.forwardOffset, 0.0, 1.0e-9);
+      // 0.19.0：全局前移已经不存在了，出厂就是 0.0（0.8.2 的 4 格 / 0.12.0 的归零都成了历史）。
+      // 前移这件事只剩调整器那一份，所以「没被调整器改过的体」锚点必须原地不动。
+      report("factory forward shift is zero", SonicProfiles.FORWARD_DEFAULT, 0.0, 1.0e-9);
       double shift = 4.0;
       double[] anchor = {10.0, 2.0, -3.0};
       double[] forward = {1.0, 0.0, 0.0};
@@ -150,17 +151,24 @@ public final class SonicBoomTest {
       SonicCone.anchorWithOffset(anchor, alongZ, shift, moved);
       report("forward offset along z", moved[2], 1.0, 1.0e-9);
 
-      // 真正落盘的那一步：spawn() 存下来的锚点必须**已经**加上前移（不是只算了个中间值）
+      // 真正落盘的那一步：没有簇参数时 spawn() 存的锚点必须**原样**（不存在隐形的全局前移）
       SonicCone.clear();
       double[] localAnchor = {1.0, 2.0, 3.0};
       double[] localForward = {0.0, 0.0, 1.0};
-      SonicCone.spawn(UUID.randomUUID(), localAnchor, localForward, 3.9, 3.04, 80);
+      SonicCone.spawn(UUID.randomUUID(), localAnchor, localForward, 5.2, 4.056, 80);
       double[] stored = SonicCone.anchorOf(0);
       check("spawn keeps a cone", stored != null, true);
-      report("spawn stores the shifted anchor z", stored[2], 3.0 + settings.forwardOffset, 1.0e-9);
+      report("spawn keeps the anchor z (no global shift)", stored[2], 3.0, 1.0e-9);
       report("spawn keeps the anchor x", stored[0], 1.0, 1.0e-9);
       report("spawn keeps the anchor y", stored[1], 2.0, 1.0e-9);
       SonicCone.clear();
+
+      // 0.19.1：预览的前移补偿（**只影响预览**，真实音爆 / 服务端包 / 蓝图 / 存档都不读它）
+      report("preview forward bias default", settings.previewForwardBias, 2.0, 1.0e-9);
+      report("preview shift = slider + bias", SonicCone.previewShift(0.0, settings), 2.0, 1.0e-9);
+      report("preview shift keeps a positive slider", SonicCone.previewShift(4.5, settings), 6.5, 1.0e-9);
+      report("preview shift carries a negative slider", SonicCone.previewShift(-3.0, settings), -1.0, 1.0e-9);
+      check("a null settings has no preview bias", SonicCone.previewShift(3.0, null) == 3.0, true);
    }
 
    /**
@@ -186,10 +194,10 @@ public final class SonicBoomTest {
          1.0e-9
       );
 
-      // 尺寸由物理体大小决定：60 格的大机体半径先夹到 14，再乘 0.75 = 10.5，锥口 11.55
+      // 尺寸由物理体大小决定：60 格的大机体半径先夹到 14（0.19.0 起不再乘任何全局倍率），锥口 15.4
       double big = SonicBoom.radiusFor(60.0, settings);
-      report("a 60 block body gets the capped radius", big, 10.5, 1.0e-9);
-      report("mouth of the capped cone", SonicCone.mouthRadius(big, settings), 11.55, 1.0e-9);
+      report("a 60 block body gets the capped radius", big, 14.0, 1.0e-9);
+      report("mouth of the capped cone", SonicCone.mouthRadius(big, settings), 15.4, 1.0e-9);
 
       // 和原版粒子云逐项对一遍手算值（length = 5.2 * 0.78 = 4.056）
       report("hand checked apex", SonicCone.apexDistance(4.056, settings), 2.4092, 1.0e-4);
@@ -1108,7 +1116,7 @@ public final class SonicBoomTest {
       java.nio.file.Path store = java.nio.file.Files.createTempFile("trail_rework_import", ".json");
       SonicProfiles.initAt(store);
       UUID kept = UUID.randomUUID();
-      SonicProfiles.put(kept.toString(), 2.0, 8.0, 0.5, 0, 1.5);
+      SonicProfiles.put(kept.toString(), 2.0, 8.0, 0.0, 0.5, 0, 1.5);
       SonicProfiles.importFromServer(new CompoundTag());
       report("an empty server table keeps the local profile", SonicProfiles.sizeFor(kept), 2.0, 1.0e-9);
       CompoundTag table = new CompoundTag();
@@ -1284,11 +1292,12 @@ public final class SonicBoomTest {
       java.nio.file.Path store = java.nio.file.Files.createTempFile("trail_rework_profiles", ".json");
       SonicProfiles.initAt(store);
       report("a fresh store has no profile", SonicProfiles.count(), 0.0, 1.0e-9);
-      SonicProfiles.put(a.id().toString(), 2.0, 10.0, 1.0, 0, 1.0);
+      SonicProfiles.put(a.id().toString(), 2.0, 10.0, 0.0, 1.0, 0, 1.0);
       report("stored profile count", SonicProfiles.count(), 1.0, 1.0e-9);
       report("size lookups go through the cluster", SonicProfiles.sizeFor(a.id()), 2.0, 1.0e-9);
-      report("forward lookups go through the cluster", SonicProfiles.forwardFor(a.id(), 4.0), 10.0, 1.0e-9);
-      report("an untouched body keeps the global forward", SonicProfiles.forwardFor(far.id(), 4.0), 4.0, 1.0e-9);
+      report("forward lookups go through the cluster", SonicProfiles.forwardFor(a.id()), 10.0, 1.0e-9);
+      // 0.19.0：没有记录的体不再有「全局前移」，出厂就是 0.0
+      report("an untouched body has no forward shift", SonicProfiles.forwardFor(far.id()), 0.0, 1.0e-9);
       report("an untouched body keeps the global size", SonicProfiles.sizeFor(far.id()), 1.0, 1.0e-9);
       report("an untouched body keeps the global shape", SonicProfiles.shapeFor(far.id()), 1.0, 1.0e-9);
       SonicProfiles.flush();
@@ -1298,7 +1307,7 @@ public final class SonicBoomTest {
       report("forward survives a reload", SonicProfiles.get(a.id().toString()).forward, 10.0, 1.0e-9);
 
       // 0.8.5：锥度（0 = 圆面，1 = 针）与预览朝向也要存得住、读得回
-      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 0.75, 3, 2.5);
+      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 0.0, 0.75, 3, 2.5);
       report("taper lookup", SonicProfiles.taperFor(a.id()), 0.75, 1.0e-9);
       report("taper becomes a length multiplier", SonicProfiles.shapeFor(a.id()), 7.59375, 1.0e-6);
       report("apex lookup", SonicProfiles.apexFor(a.id()), 3.0, 1.0e-9);
@@ -1308,6 +1317,49 @@ public final class SonicBoomTest {
       report("density survives a reload", SonicProfiles.get(a.id().toString()).density, 2.5, 1.0e-9);
       report("apex survives a reload", SonicProfiles.get(a.id().toString()).apex, 3.0, 1.0e-9);
       check("a non-default apex keeps the entry alive", SonicProfiles.count() == 1, true);
+
+      // 0.18.0：高度（世界 Y 偏移）也要存得住、读得回，而且真的把云往世界 +Y 抬
+      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 6.0, 0.5, 0, SonicProfiles.DENSITY_DEFAULT);
+      report("height lookup", SonicProfiles.heightFor(a.id(), 0.0), 6.0, 1.0e-9);
+      report("an untouched body keeps the caller height", SonicProfiles.heightFor(far.id(), 3.5), 3.5, 1.0e-9);
+      SonicProfiles.flush();
+      SonicProfiles.initAt(store);
+      report("height survives a reload", SonicProfiles.get(a.id().toString()).height, 6.0, 1.0e-9);
+      // 高度加在**世界 Y** 上（服务端 fire / 客户端兜底 / 调整器预览三条路同一个规则）：
+      // 世界点抬 6 格 → 换到体局部 → 再换回世界，Y 还是高 6 格，而且水平位置一点没动。
+      Quaterniond tilted = new Quaterniond().rotationY(Math.PI * 0.5);
+      double[] anchorLocal = new double[3];
+      double[] anchorWorld = new double[3];
+      SableSubLevels.inversePosition(tilted, 10.0, 5.0, 0.0, 3.0, 1.0, 2.0, 10.0, 5.0 + 6.0, -1.0, anchorLocal);
+      SableSubLevels.forwardPosition(
+         tilted, 10.0, 5.0, 0.0, 3.0, 1.0, 2.0, anchorLocal[0], anchorLocal[1], anchorLocal[2], anchorWorld
+      );
+      report("a height of 6 lifts the cloud 6 blocks in world y", anchorWorld[1], 11.0, 1.0e-9);
+      report("... and it does not drag the cloud sideways", anchorWorld[2], -1.0, 1.0e-9);
+
+      // 0.18.0：旧存档（version 5）里「还是出厂值」的浓度跟着翻倍，故意调过的值原样保留
+      java.nio.file.Path legacy = java.nio.file.Files.createTempFile("trail_rework_profiles_legacy", ".json");
+      java.nio.file.Files.writeString(
+         legacy,
+         "{\n"
+            + "  \"version\": 5,\n"
+            + "  \"profiles\": {\n"
+            + "    \"untouched-dc\": { \"size\": 1.000, \"forward\": 0.000, \"taper\": 0.500, \"apex\": \"east\", \"density\": 1.000 },\n"
+            + "    \"tuned-dc\": { \"size\": 1.500, \"forward\": 2.000, \"taper\": 0.600, \"apex\": \"east\", \"density\": 1.500 }\n"
+            + "  },\n"
+            + "  \"designs\": {}\n"
+            + "}\n",
+         java.nio.charset.StandardCharsets.UTF_8
+      );
+      SonicProfiles.initAt(legacy);
+      report("an old file keeps its deliberate density", SonicProfiles.get("tuned-dc").density, 1.5, 1.0e-9);
+      report("an old factory density doubles with 0.18.0", SonicProfiles.get("untouched-dc").density, 2.0, 1.0e-9);
+      report("the migrated height defaults to the global one", SonicProfiles.get("untouched-dc").height, 0.0, 1.0e-9);
+      // 新版本写盘之后不再重复迁移
+      SonicProfiles.flush();
+      SonicProfiles.initAt(legacy);
+      report("the migration does not run twice", SonicProfiles.get("untouched-dc").density, 2.0, 1.0e-9);
+      SonicProfiles.clear();
       // 锥度 ↔ 锥长倍率：0.5 就是出厂外形（×1），两头分别是 0（圆面）和 32（针）
       report("taper 0.5 is the stock cone", SonicProfiles.shapeFromTaper(0.5), 1.0, 1.0e-9);
       report("taper 0 has no length at all", SonicProfiles.shapeFromTaper(0.0), 0.0, 1.0e-9);
@@ -1340,12 +1392,12 @@ public final class SonicBoomTest {
       check("the cycle runs south then north", SonicProfiles.cycleApex(2, 1) == 3, true);
 
       // 改回出厂值就等于删掉这条（回落到全局配置）
-      SonicProfiles.put(a.id().toString(), 1.0, 0.0, 0.5, 0, 1.0);
+      SonicProfiles.put(a.id().toString(), 1.0, 0.0, 0.0, 0.5, 0, SonicProfiles.DENSITY_DEFAULT);
       report("resetting to the global values drops the entry", SonicProfiles.count(), 0.0, 1.0e-9);
 
       // 簇参数真的进到锥里：半径 ×2、锥长 ×2、锚点沿锥尖前移 10 格
       SonicProfiles.initAt(store);
-      SonicProfiles.put(a.id().toString(), 2.0, 10.0, 0.5, 0, 1.0);
+      SonicProfiles.put(a.id().toString(), 2.0, 10.0, 0.0, 0.5, 0, 1.0);
       SonicCone.clear();
       double[] anchor = {0.0, 0.0, 3.0};
       double[] forward = {0.0, 0.0, 1.0};
@@ -1353,18 +1405,18 @@ public final class SonicBoomTest {
       report("cluster size doubles the cone radius", SonicCone.radiusOf(0), 6.0, 1.0e-9);
       report("cluster size doubles the cone length", SonicCone.lengthOf(0), 4.68, 1.0e-9);
       report("cluster forward offset moves the anchor", SonicCone.anchorOf(0)[2], 13.0, 1.0e-9);
-      // 没有记录的体照旧用全局值（4 格）
+      // 没有记录的体：前移是出厂 0.0（0.19.0 删掉了全局 forward_offset），所以锚点原地不动
       check("spawn still works without a profile", SonicCone.spawn(far.id(), anchor, forward, 3.0, 2.34, 80), true);
-      report("an unprofiled body keeps the global offset", SonicCone.anchorOf(1)[2], 3.0 + TrailConfig.sonicBoom().forwardOffset, 1.0e-9);
+      report("an unprofiled body keeps its anchor (no global shift)", SonicCone.anchorOf(1)[2], 3.0, 1.0e-9);
       report("an unprofiled body keeps its radius", SonicCone.radiusOf(1), 3.0, 1.0e-9);
       // 锥度 0 = 圆面：锥长真的是 0，半径不动
-      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 0.0, 0, 1.0);
+      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 0.0, 0.0, 0, 1.0);
       check("spawn accepts a flat disc", SonicCone.spawn(a.id(), anchor, forward, 3.0, 2.34, 80), true);
       report("taper 0 collapses the cone length", SonicCone.lengthOf(2), 0.0, 1.0e-12);
       report("taper 0 leaves the mouth radius alone", SonicCone.radiusOf(2), 3.0, 1.0e-9);
       report("taper 0 keeps the global anchor", SonicCone.anchorOf(2)[2], 7.0, 1.0e-9);
       // 锥度 1 = 针：32 倍锥长
-      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 1.0, 0, 1.0);
+      SonicProfiles.put(a.id().toString(), 1.0, 4.0, 0.0, 1.0, 0, 1.0);
       check("spawn accepts a needle", SonicCone.spawn(a.id(), anchor, forward, 3.0, 2.34, 80), true);
       report("taper 1 makes the needle 32x long", SonicCone.lengthOf(3), 74.88, 1.0e-6);
       report("the needle keeps its mouth radius", SonicCone.radiusOf(3), 3.0, 1.0e-9);
@@ -1382,14 +1434,23 @@ public final class SonicBoomTest {
       report("forward slider round trip (4.0)", SonicAdjustScreen.forwardOfSlider(SonicAdjustScreen.sliderOfForward(4.0)), 4.0, 1.0e-9);
       report("forward slider round trip (-12.5)", SonicAdjustScreen.forwardOfSlider(SonicAdjustScreen.sliderOfForward(-12.5)), -12.5, 1.0e-9);
       report("size slider quantises to 0.05", SonicAdjustScreen.quantize(1.2345, 0.05), 1.25, 1.0e-9);
+      // 0.18.0：高度滑块（世界 Y 偏移）—— 左端 -32、右端 +32、中点 0、步长 0.5
+      report("height slider at the far left", SonicAdjustScreen.heightOfSlider(0.0), -32.0, 1.0e-9);
+      report("height slider at zero", SonicAdjustScreen.heightOfSlider(0.5), 0.0, 1.0e-9);
+      report("height slider at the far right", SonicAdjustScreen.heightOfSlider(1.0), 32.0, 1.0e-9);
+      report("height slider snaps to 0.5", SonicAdjustScreen.heightOfSlider(0.2), -19.0, 1.0e-9);
+      report("height slider round trip (6.0)", SonicAdjustScreen.heightOfSlider(SonicAdjustScreen.sliderOfHeight(6.0)), 6.0, 1.0e-9);
+      report("height slider round trip (-12.5)", SonicAdjustScreen.heightOfSlider(SonicAdjustScreen.sliderOfHeight(-12.5)), -12.5, 1.0e-9);
       // 锥度滑块：左端 = 圆面、右端 = 针、中间 0.50 = 出厂外形、步长 0.05
-      // 0.9.3：浓度倍率（调整器页面上的「浓度」滑块，按簇保存）
+      // 0.9.3：浓度倍率（调整器页面上的「浓度」滑块，按簇保存）；0.18.0 起出厂 2.0、上限 6.0
       report("density slider at the far left", SonicAdjustScreen.densityOfSlider(0.0), 0.25, 1.0e-9);
-      report("density slider in the middle", SonicAdjustScreen.densityOfSlider(0.5), 1.65, 1.0e-9);
-      report("density slider at the far right", SonicAdjustScreen.densityOfSlider(1.0), 3.0, 1.0e-9);
-      report("density slider snaps to 0.05", SonicAdjustScreen.densityOfSlider(0.1), 0.55, 1.0e-9);
+      report("density slider in the middle", SonicAdjustScreen.densityOfSlider(0.5), 3.15, 1.0e-9);
+      report("density slider at the far right", SonicAdjustScreen.densityOfSlider(1.0), 6.0, 1.0e-9);
+      report("density slider snaps to 0.05", SonicAdjustScreen.densityOfSlider(0.1), 0.85, 1.0e-9);
       report("density slider round trip (1.0)", SonicAdjustScreen.densityOfSlider(SonicAdjustScreen.sliderOfDensity(1.0)), 1.0, 1.0e-9);
       report("density slider round trip (2.4)", SonicAdjustScreen.densityOfSlider(SonicAdjustScreen.sliderOfDensity(2.4)), 2.4, 1.0e-9);
+      report("the factory density is 2.0", SonicProfiles.DENSITY_DEFAULT, 2.0, 1.0e-9);
+      report("the density slider top is 6.0", SonicProfiles.DENSITY_MAX, 6.0, 1.0e-9);
       report("taper slider at the far left", SonicAdjustScreen.taperOfSlider(0.0), 0.0, 1.0e-12);
       report("taper slider in the middle", SonicAdjustScreen.taperOfSlider(0.5), 0.5, 1.0e-9);
       report("taper slider at the far right", SonicAdjustScreen.taperOfSlider(1.0), 1.0, 1.0e-9);
@@ -1432,7 +1493,7 @@ public final class SonicBoomTest {
       SonicProfiles.clear();
       SonicBoom.live().put(firstBody, shape.get(0));
       SonicBoom.live().put(secondBody, shape.get(1));
-      SonicProfiles.put(firstBody.toString(), design, 2.0, 10.0, 0.75, 3, 2.5);
+      SonicProfiles.put(firstBody.toString(), design, 2.0, 10.0, 0.0, 0.75, 3, 2.5);
       report("the design table got the record", (double)SonicProfiles.designCount(), 1.0, 1.0e-9);
       report("a rebuilt cluster finds the record by shape", SonicProfiles.byDesign(List.of(firstBody, secondBody)).size, 2.0, 1.0e-9);
       report("the shape lookup keeps the density", SonicProfiles.byDesign(List.of(firstBody, secondBody)).density, 2.5, 1.0e-9);
@@ -1466,8 +1527,12 @@ public final class SonicBoomTest {
          report("config cone alpha", boom.get("alpha").getAsInt(), 236.0, 1.0e-9);
          report("config axial_steps", boom.get("axial_steps").getAsInt(), 10.0, 1.0e-9);
          report("config average_ticks", boom.get("average_ticks").getAsInt(), 5.0, 1.0e-9);
-         report("config size_multiplier", boom.get("size_multiplier").getAsDouble(), 0.75, 1.0e-9);
-         report("config forward_offset", boom.get("forward_offset").getAsDouble(), 0.0, 1.0e-9);
+         // 0.19.0：这两个键连同代码一起删了 —— 老 config 里如果还留着也照样能跑（读的时候根本不看）
+         check("config has no size_multiplier", boom.has("size_multiplier"), false);
+         check("config has no forward_offset", boom.has("forward_offset"), false);
+         report("config height_offset", boom.get("height_offset").getAsDouble(), 0.0, 1.0e-9);
+         // 0.19.1：预览补偿量（只影响预览）
+         report("config preview_forward_bias", boom.get("preview_forward_bias").getAsDouble(), 2.0, 1.0e-9);
          report("config cluster_link_distance", boom.get("cluster_link_distance").getAsDouble(), 2.5, 1.0e-9);
          report("config max_distance", boom.get("max_distance").getAsDouble(), 768.0, 1.0e-9);
          report("config sound_distance", boom.get("sound_distance").getAsDouble(), 256.0, 1.0e-9);

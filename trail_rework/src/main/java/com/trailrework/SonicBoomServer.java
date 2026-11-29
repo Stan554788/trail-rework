@@ -246,12 +246,27 @@ final class SonicBoomServer {
          return false;
       }
 
+      // 参数：先按簇键查，再按结构指纹查（都是客户端推上来的那张表）
+      List<UUID> members = SonicCluster.members(body.id(), snapshot, SonicCluster.linkDistance());
+      CompoundTag profile = profileFor(members);
+      double size = clamp(readDouble(profile, "size", 1.0), SonicProfiles.SIZE_MIN, SonicProfiles.SIZE_MAX);
+      double taper = clamp(readDouble(profile, "taper", SonicProfiles.TAPER_DEFAULT), SonicProfiles.TAPER_MIN, SonicProfiles.TAPER_MAX);
+      double density = clamp(readDouble(profile, "density", SonicProfiles.DENSITY_DEFAULT), SonicProfiles.DENSITY_MIN, SonicProfiles.DENSITY_MAX);
+      // 0.19.0：全局 forward_offset 已删除 → 没有簇参数就是出厂 0.0（和客户端 SonicCone.spawn 同一个常量）
+      double offset = clamp(
+         readDouble(profile, "forward", SonicProfiles.FORWARD_DEFAULT), SonicProfiles.FORWARD_MIN, SonicProfiles.FORWARD_MAX
+      );
+      // 0.18.0：音爆云高度（世界 Y 偏移，格）—— 和客户端 SonicBoom.fire / 调整器预览用的是同一个规则
+      double height = clamp(
+         readDouble(profile, "height", settings.heightOffset), SonicProfiles.HEIGHT_MIN, SonicProfiles.HEIGHT_MAX
+      );
+
       double[] local = new double[3];
       // 0.11.1：锚点用**位姿位置**换算，不用 boundingBox 中心。
       // 位姿位置对应的体局部坐标恰好就是 rotationPoint（`world = orientation * (local - rotationPoint) + position`
       // 里 local = rotationPoint 的那一点），也就是物理体的自身原点 —— 一定在体内，而且不依赖包围盒是
       // 世界空间还是体局部空间（0.11.0 用包围盒中心，服务端如果拿到的是局部盒，锚点会飞到一个完全无关的地方）。
-      if (!SableSubLevels.toLocal(track.pose(), body.x(), body.y(), body.z(), local)) {
+      if (!SableSubLevels.toLocal(track.pose(), body.x(), body.y() + height, body.z(), local)) {
          return false;
       }
 
@@ -261,16 +276,6 @@ final class SonicBoomServer {
       }
 
       normalize(forward);
-
-      // 参数：先按簇键查，再按结构指纹查（都是客户端推上来的那张表）
-      List<UUID> members = SonicCluster.members(body.id(), snapshot, SonicCluster.linkDistance());
-      CompoundTag profile = profileFor(members);
-      double size = clamp(readDouble(profile, "size", 1.0), SonicProfiles.SIZE_MIN, SonicProfiles.SIZE_MAX);
-      double taper = clamp(readDouble(profile, "taper", SonicProfiles.TAPER_DEFAULT), SonicProfiles.TAPER_MIN, SonicProfiles.TAPER_MAX);
-      double density = clamp(readDouble(profile, "density", SonicProfiles.DENSITY_DEFAULT), SonicProfiles.DENSITY_MIN, SonicProfiles.DENSITY_MAX);
-      double offset = clamp(
-         readDouble(profile, "forward", settings.forwardOffset), SonicProfiles.FORWARD_MIN, SonicProfiles.FORWARD_MAX
-      );
 
       double radius = SonicRules.radiusFor(body.largest(), settings) * size;
       double length = SonicRules.lengthFor(radius, settings) * SonicProfiles.shapeFromTaper(taper);

@@ -118,6 +118,36 @@ public final class TrailStore {
       int entityId,
       float phase
    ) {
+      return push(
+         level, key, position, settings, now, widthScale, alphaScale, maxLength, solidColor, minSpeed, lifetimeOverride, identity, entityId, phase, false
+      );
+   }
+
+   /**
+    * @param lagOneTick 0.21.6: append this capture one tick late, so the history never runs ahead of the tip.
+    *                   Only the aero / smoker generator asks for it - it is the one producer whose tip is
+    *                   evaluated from {@code renderPose(partialTick)} every frame, and that pose lerps the
+    *                   previous tick into this one, i.e. it lies inside the very segment the newest sample
+    *                   closes. Every other producer keeps the old behaviour bit for bit.
+    * @see SampleLag
+    */
+   static boolean push(
+      ClientLevel level,
+      long key,
+      Vec3 position,
+      TrailSettings settings,
+      long now,
+      double widthScale,
+      double alphaScale,
+      double maxLength,
+      int solidColor,
+      double minSpeed,
+      double lifetimeOverride,
+      boolean identity,
+      int entityId,
+      float phase,
+      boolean lagOneTick
+   ) {
       ensureLevel(level);
       Trail trail = TRAILS.computeIfAbsent(key, ignored -> new Trail(settings));
       trail.settings = settings;
@@ -169,8 +199,36 @@ public final class TrailStore {
       trail.attached = true;
       trail.lastSeen = now;
 
+      // 0.21.6: the history may only hold positions the tip has already passed. For a generator hanging on a
+      // physical body the capture of THIS tick is not one of them: renderPose(partialTick) lerps the previous
+      // tick into this one, so the drawn tip is still on its way towards it. Holding the capture for one tick
+      // (flight control does exactly the same, `this.active.append(this.previous, ...)`) turns the head piece
+      // from a backwards overlay of the last tick of travel into the smoothly growing segment at the front.
+      Vec3 sample = position;
+      double sampleTime = (double)now;
+      if (lagOneTick) {
+         trail.lagged = true;
+         if (trail.lag.offer(position, headTime, now)) {
+            sample = trail.lag.held();
+            sampleTime = trail.lag.heldTime();
+         } else if (trail.samples.isEmpty()) {
+            // 0.21.7（0.21.6 的回归）：这条带子的第一次采样还是要立刻入历史。否则它有整整一个 tick 是
+            // 「没有历史」的，而 TrailStore.tick 里那条清理是 `!attached && samples.isEmpty() → remove`，
+            // 气动尾迹的 key 又永远不在 SEEN 里 —— 于是带子每 tick 都被建出来又删掉，永远拿不到第二个采样，
+            // 尾迹整条消失。第一次先落一个点，延迟从第二次采样开始生效（下一个点跟它重合，去重直接跳过，
+            // 所以实际延迟还是一 tick，只是这个 tick 里带子不会再是空的）。
+            sample = position;
+            sampleTime = headTime;
+         } else {
+            // nothing to append yet: the tip starts at the first capture and grows from the next one on
+            trail.lastPushTime = now;
+            trail.headLive = true;
+            return true;
+         }
+      }
+
       Vec3 last = trail.lastPosition;
-      double distance = last == null ? 0.0 : last.distanceTo(position);
+      double distance = last == null ? 0.0 : last.distanceTo(sample);
       // a stationary emitter would otherwise stack identical samples and break the ribbon
       if (last != null && distance < 1.0E-4) {
          trail.lastPushTime = now;
@@ -181,13 +239,13 @@ public final class TrailStore {
       if (trail.minSpeed > 0.0) {
          // measure the real speed between two consecutive probes, not from the last accepted sample:
          // otherwise a slow mover keeps accumulating distance and eventually punches through the gate
-         double probeDistance = trail.probePosition == null ? distance : trail.probePosition.distanceTo(position);
+         double probeDistance = trail.probePosition == null ? distance : trail.probePosition.distanceTo(sample);
          long probeTicks = trail.probePosition == null ? 1L : Math.max(1L, now - trail.probeTime);
-         trail.probePosition = position;
+         trail.probePosition = sample;
          trail.probeTime = now;
          if (probeDistance / (double)probeTicks < trail.minSpeed) {
             // below the block's minimum speed the aerodynamic trail simply does not exist
-            trail.lastPosition = position;
+            trail.lastPosition = sample;
             trail.lastPushTime = now;
             trail.headLive = false;
             return false;
@@ -204,8 +262,8 @@ public final class TrailStore {
       }
 
       boolean breakBefore = last != null && distance > MAX_CONNECTED_DISTANCE;
-      trail.appendInterpolated(last, position, (double)now, breakBefore, key);
-      trail.lastPosition = position;
+      trail.appendInterpolated(last, sample, sampleTime, breakBefore, key);
+      trail.lastPosition = sample;
       trail.lastPushTime = now;
       trail.lastAcceptedTick = now;
       trail.headLive = true;
@@ -216,6 +274,9 @@ public final class TrailStore {
    static void markStopped(long key) {
       Trail trail = TRAILS.get(key);
       if (trail != null) {
+         // 0.21.6: the capture of the last tick is still in the lag queue; a stopped generator must still end
+         // its plume on the position it actually emitted from
+         trail.flushPending();
          trail.headLive = false;
       }
    }
@@ -229,7 +290,11 @@ public final class TrailStore {
          }
 
          trail.trim(now);
-         if (!trail.attached && trail.samples.isEmpty()) {
+         // 0.21.7: 刚采过样的带子即便这一刻还没有采样也不算陈旧 —— 晚一 tick 入队的气动尾迹在第一个 tick
+         // 里正好是这种状态（`TrailStore.tick` 可能排在这一 tick 的采样之前，也可能在之后）。
+         // 真的没发生器的带子 lastSeen 会一路变老，两 tick 后照旧被收掉，不会漏。
+         boolean fresh = now - trail.lastSeen <= 1L;
+         if (!trail.attached && trail.samples.isEmpty() && !fresh) {
             iterator.remove();
          }
       }
@@ -517,6 +582,24 @@ public final class TrailStore {
       return TRAILS.size();
    }
 
+   /**
+    * 0.21.3：现在有几条带子是「尖端贴在发生器上」的（{@link Trail#attachHead} 生效中）。
+    *
+    * <p>为什么要在 {@code /trailrework status} 里看见它：贴附路径任何一环失败都会**静默**退回速度外推
+    * （这是故意的，宁可退也不能不画），于是「高速下还是一闪一闪」既可能是没生效，也可能是别的原因。
+    * 有这一行就能一眼分开。
+    */
+   static int gluedTrails() {
+      int glued = 0;
+      for (Trail trail : TRAILS.values()) {
+         if (trail.headBody() != null && trail.headLive()) {
+            glued++;
+         }
+      }
+
+      return glued;
+   }
+
    static int liveSamples() {
       int total = 0;
       for (Trail trail : TRAILS.values()) {
@@ -526,6 +609,41 @@ public final class TrailStore {
       return total;
    }
 
+   /**
+    * 0.21.6：有几条带子的历史是「晚一 tick 入队」的（只有气动/拉烟发生器）。
+    *
+    * <p>和 {@link #gluedTrails()} 一样是为了能在游戏里分开「没生效」和「生效了但还看得出别的毛病」：
+    * {@code lag} 应该等于正在拉烟的那几台发生器，{@code glued} 相等就说明「历史在尖端后面」这条也成立了。
+    */
+   static int laggedTrails() {
+      int lagged = 0;
+      for (Trail trail : TRAILS.values()) {
+         if (trail.lagged()) {
+            lagged++;
+         }
+      }
+
+      return lagged;
+   }
+
+   /**
+    * 0.21.9：「贴附中的那条气动尾迹现在拿到的透明度系数」。
+    *
+    * <p>方块 GUI 的 alpha 滑条（0..100% = 存储 0..255）应该 1:1 地变成这条系数（30% → 0.30）。
+    * 游戏里看不出滑条有没有生效时，看这一行：拖动滑条它应该跟着变；一直是同一个数就说明没接到。
+    *
+    * @return 透明度系数；没有贴附中的带子时返回 -1
+    */
+   static double gluedAlphaScale() {
+      for (Trail trail : TRAILS.values()) {
+         if (trail.headBody() != null) {
+            return trail.alphaScale;
+         }
+      }
+
+      return -1.0;
+   }
+
    public record Sample(Vec3 position, Vec3 driftPerTick, double createdAt, boolean breakBefore, double cumulativeDistance) {
       public Vec3 renderPosition(double now) {
          return this.position.add(this.driftPerTick.scale(Math.max(0.0, now - this.createdAt)));
@@ -533,6 +651,22 @@ public final class TrailStore {
 
       Sample withBreakBefore() {
          return this.breakBefore ? this : new Sample(this.position, this.driftPerTick, this.createdAt, true, this.cumulativeDistance);
+      }
+   }
+
+   /**
+    * 0.21.2：把这条带子的**尖端**挂到一台发生器（客户端物理体）上。
+    *
+    * <p>为什么：发生器每 tick 才被采样一次，位置来自那一 tick 的位姿；靠「最新采样 + 速度外推」去补，
+    * 高速时（17 格/tick）外推方向/速率任何一点误差都会被放大成肉眼可见的「一跳一跳」。
+    * 飞控自己的尾迹不这么做：它每帧用 {@code body.renderPose(partialTick).transformPosition(localEmitter)}
+    * 直接把尖端算在发生器上（见 {@code AerodynamicTrailMesh.build}）。这里存的就是那次变换要用的输入：
+    * 物理体、体局部发射点、体局部朝向、以及沿朝向后退的距离。
+    */
+   static void attachHead(long key, Object subLevel, double[] local, double[] localDir, double offset) {
+      Trail trail = TRAILS.get(key);
+      if (trail != null) {
+         trail.attachHead(subLevel, local, localDir, offset);
       }
    }
 
@@ -575,6 +709,32 @@ public final class TrailStore {
       private double frozenLifetime = -1.0;
       /** Highest ease in value this ribbon has ever reached: the ribbon can only ever get thicker. */
       private double growFloor;
+      /** 0.20.9: smoothed render tip and its velocity (see {@link #smoothTip}). */
+      private Vec3 tipPosition;
+      private Vec3 tipVelocity;
+      private Vec3 tipTarget;
+      private long tipNanos;
+      /**
+       * 0.21.2：尖端贴着的发生器（客户端物理体）+ 体局部发射点 / 朝向 / 后退距离。
+       * 非空时渲染每帧用 {@code renderPose(partialTick)} 现算尖端（{@link TrailRenderer}），不再靠速度外推。
+       */
+      private Object headBody;
+      private double[] headLocal;
+      private double[] headLocalDir;
+      private double headLocalOffset;
+      /**
+       * 0.21.6：一 tick 的采样延迟（见 {@code push(..., lagOneTick)}）。
+       *
+       * <p>飞控自己的那份历史就是这么入队的：反编译的
+       * {@code AerodynamicTrailClientEffects.Trail.sample} 里
+       * {@code this.active.append(this.previous, this.previousLight)} —— 它 append 的是**上一 tick** 的发射点，
+       * 这一 tick 的点留到下一 tick 才入历史。于是历史永远只到「上一 tick 的位置」，而每帧画出来的尖端
+       * （{@code renderPose(partial)}，在 lastPose 和 logicalPose 之间插值）永远落在历史**前面**，
+       * 中间那一格正好是本 tick 连续长出来的那一段。
+       */
+      private final SampleLag lag = new SampleLag();
+      /** True when the samples of this trail are appended one tick late ({@link #lag}). */
+      private boolean lagged;
 
       Trail(TrailSettings settings) {
          this.settings = settings;
@@ -650,6 +810,11 @@ public final class TrailStore {
          return this.birthTick;
       }
 
+      /** Store key of this ribbon: one emitter / one projectile is always exactly one key. */
+      public long key() {
+         return this.key;
+      }
+
       public Vec3 headPosition() {
          return this.headPosition;
       }
@@ -697,6 +862,116 @@ public final class TrailStore {
          return this.headLive;
       }
 
+      /**
+       * 0.21.2：把尖端挂到这台发生器上（参数含义见 {@link TrailStore#attachHead}）。
+       *
+       * <p>只在「有物理体 + 有体局部发射点」时生效；任何一项不成立就退回原来的速度外推，不会两边都算一遍。
+       */
+      void attachHead(Object subLevel, double[] local, double[] localDir, double offset) {
+         if (subLevel == null || local == null || local.length < 3) {
+            this.headBody = null;
+            return;
+         }
+
+         this.headBody = subLevel;
+         this.headLocal = new double[] {local[0], local[1], local[2]};
+         this.headLocalDir = localDir != null && localDir.length >= 3
+            ? new double[] {localDir[0], localDir[1], localDir[2]}
+            : null;
+         // 0.21.10：负数 = 沿航向往前（拉烟器用 -1），所以这里不能再钳到 0
+         this.headLocalOffset = Math.max(-32.0, Math.min(32.0, offset));
+      }
+
+      /** 尖端挂着的发生器；null = 这条带子不挂物理体（导弹 / 火箭 / 粒子链）。 */
+      public Object headBody() {
+         return this.headBody;
+      }
+
+      /** 体局部发射点（块面中心，不含量程偏移）。 */
+      public double[] headLocal() {
+         return this.headLocal;
+      }
+
+      /** 体局部航向（单位向量），沿它后退 {@link #headLocalOffset()} 格就是尖端。 */
+      public double[] headLocalDir() {
+         return this.headLocalDir;
+      }
+
+      public double headLocalOffset() {
+         return this.headLocalOffset;
+      }
+
+      /**
+       * 0.20.9: the tip the renderer actually draws, following {@code target} as a critically damped spring.
+       *
+       * <p>An aerodynamic generator is sampled once per client tick, and the pose that sample is taken from only
+       * advances at the body's own rate, so the raw target lands in jumps - the tip then reads as a blinking point
+       * instead of a tip glued to the generator. Feeding the spring with the target's own velocity as well means a
+       * constant motion is followed with NO lag at all (the spring's error is zero once it matches), while a jump is
+       * spread over about one time constant and settles without overshoot.
+       *
+       * @param target world position the tip should reach
+       * @param tau    time constant in seconds (0 = follow the target exactly, the old behaviour)
+       * @param nanos  frame time (System.nanoTime)
+       */
+      public Vec3 smoothTip(Vec3 target, Vec3 feedVelocity, double tau, long nanos) {
+         if (target == null) {
+            return this.tipPosition;
+         }
+
+         if (tau <= 0.0) {
+            this.tipPosition = target;
+            this.tipVelocity = feedVelocity == null ? Vec3.ZERO : feedVelocity;
+            this.tipNanos = nanos;
+            return target;
+         }
+
+         if (this.tipPosition == null) {
+            this.tipPosition = target;
+            this.tipVelocity = feedVelocity == null ? Vec3.ZERO : feedVelocity;
+            this.tipNanos = nanos;
+            return target;
+         }
+
+         double dt = (double)(nanos - this.tipNanos) / 1.0E9;
+         this.tipNanos = nanos;
+         if (dt <= 0.0) {
+            return this.tipPosition;
+         }
+
+         dt = Math.min(dt, 0.1);
+         Vec3 feed = feedVelocity == null ? Vec3.ZERO : feedVelocity;
+         if (feed.lengthSqr() > 256.0 * 256.0) {
+            feed = feed.normalize().scale(256.0);
+         }
+
+         // critically damped follower, fed with the emitter's own velocity so a constant motion has NO lag:
+         // the spring term only has to absorb what the feed cannot predict (a jump, a reversal, a cut)
+         double omega = 2.0 / Math.max(0.01, tau);
+         // sub-step so one long frame cannot blow the spring up (omega * h stays small)
+         int steps = (int)Math.ceil(omega * dt / 0.2);
+         steps = Math.max(1, Math.min(8, steps));
+         double h = dt / (double)steps;
+         Vec3 position = this.tipPosition;
+         Vec3 velocity = this.tipVelocity;
+         for (int step = 0; step < steps; step++) {
+            Vec3 accel = target.subtract(position).scale(omega * omega)
+               .add(feed.subtract(velocity).scale(2.0 * omega));
+            velocity = velocity.add(accel.scale(h));
+            position = position.add(velocity.scale(h));
+         }
+
+         this.tipVelocity = velocity;
+         Vec3 next = position;
+         if (next.distanceToSqr(target) > 65536.0) {
+            // a cut or a teleport: do not drag the smoke across the map
+            next = target;
+            this.tipVelocity = feed;
+         }
+
+         this.tipPosition = next;
+         return next;
+      }
       public boolean identity() {
          return this.identity;
       }
@@ -721,6 +996,35 @@ public final class TrailStore {
 
       public void detach() {
          this.attached = false;
+         // 0.21.2: 发生器不再产烟时立刻松手，尖端回退到「速度外推 + 收尖」那条老路径
+         this.headBody = null;
+         // 0.21.6: 那一 tick 还没入历史的点也不要了，否则复活时会先补一段旧烟
+         this.lag.clear();
+      }
+
+      /** 0.21.6: 这条带子的采样是不是比发射点晚一 tick 入历史（只有气动/拉烟发生器是）。 */
+      public boolean lagged() {
+         return this.lagged;
+      }
+
+      /**
+       * 0.21.6: appends the point that was held back one tick, so a stopped generator still ends on its last
+       * emitted position instead of one tick short of it.
+       */
+      void flushPending() {
+         Vec3 pending = this.lag.take();
+         if (pending == null) {
+            return;
+         }
+
+         Vec3 last = this.lastPosition;
+         if (last != null && last.distanceTo(pending) < 1.0E-4) {
+            return;
+         }
+
+         boolean breakBefore = last != null && last.distanceTo(pending) > MAX_CONNECTED_DISTANCE;
+         this.appendInterpolated(last, pending, this.lag.heldTime(), breakBefore, this.key);
+         this.lastPosition = pending;
       }
 
       /** Appends the new sample, filling the segment with extra points so fast movers stay continuous. */
@@ -792,6 +1096,76 @@ public final class TrailStore {
                this.samples.removeFirst();
             }
          }
+      }
+   }
+
+   /**
+    * 0.21.6: one tick of delay between the emitter capture and the history.
+    *
+    * <p>The generator is sampled once per tick, at {@code logicalPose()} of that tick, while the drawn tip is
+    * {@code renderPose(partialTick)} - a lerp from the <b>previous</b> tick into the current one. Appending the
+    * current capture immediately therefore puts the newest sample up to a whole tick of travel <em>in front</em>
+    * of the drawn tip, and the head segment has to run backwards over ground the ribbon already covers. Its
+    * length is one tick of travel, so it grows with speed and the tip seems to be thrown forward and back once
+    * per tick.
+    *
+    * <p>Holding every capture for one tick - exactly what the flight control mod does with
+    * {@code this.active.append(this.previous, ...)} - keeps the history strictly behind the tip: the head then
+    * extends <em>forward</em> from the newest sample and the piece between the two is the smoothly growing
+    * segment the eye follows.
+    */
+   static final class SampleLag {
+      /** A gap larger than this means the trail was not being fed: the held point is stale and is dropped. */
+      static final long MAX_GAP = 2L;
+      private Vec3 point;
+      private double time;
+      private long tick = Long.MIN_VALUE;
+      private Vec3 held;
+      private double heldTime;
+
+      /**
+       * Takes this tick's capture and hands the previous one over.
+       *
+       * @return true when {@link #held()} is the capture of the previous tick and may be appended now
+       */
+      boolean offer(Vec3 position, double positionTime, long now) {
+         Vec3 previous = this.point;
+         double previousTime = this.time;
+         long previousTick = this.tick;
+         this.point = position;
+         this.time = positionTime;
+         this.tick = now;
+         this.held = previous;
+         this.heldTime = previousTime;
+         return previous != null && now - previousTick <= MAX_GAP;
+      }
+
+      /** The capture {@link #offer} handed over, or null. */
+      Vec3 held() {
+         return this.held;
+      }
+
+      /** Creation time of {@link #held()} / of the last {@link #take()}. */
+      double heldTime() {
+         return this.heldTime;
+      }
+
+      /** Hands the still pending capture over (used when the generator stops). */
+      Vec3 take() {
+         Vec3 pending = this.point;
+         this.held = pending;
+         this.heldTime = this.time;
+         this.point = null;
+         this.time = 0.0;
+         this.tick = Long.MIN_VALUE;
+         return pending;
+      }
+
+      void clear() {
+         this.point = null;
+         this.held = null;
+         this.heldTime = 0.0;
+         this.tick = Long.MIN_VALUE;
       }
    }
 

@@ -4,15 +4,15 @@
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File ..\run-tests.ps1 `
-    -Jdk  "<JDK21>" `
-    -Libs "%USERPROFILE%\.minecraft\libraries" `
+    -Jdk  "D:\java21\jdk-21.0.3" `
+    -Libs "F:\航空学\.minecraft\libraries" `
     -Jar  "..\..\dist\trail_rework-0.6.0.jar"
 ```
 
 退出码 0 = 全绿；`run-tests.ps1` 末尾还会打印一张「不变量漂移」清单（数值偏离预期、
 不算失败，但值得看一眼）。
 
-## 用例一览（0.6.0，17 个）
+## 用例一览（0.17.0，19 个）
 
 | 用例 | 守住的东西 |
 |---|---|
@@ -33,6 +33,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ..\run-tests.ps1 `
 | `MonotoneFadeTest` | 导弹尾迹浓淡单调，尾巴不会又亮回来 |
 | `EmitterTrackerTest` | 铸造一级 ID：同一股流稳定、并排两股分开、迎头分开、过期不复用 |
 | `MissileLinkTest` | **0.6.0 的连接规则**：一级 ID 号段/隔离、二级 ID 只接相邻段、段内排序、同 tick 去重按弹体 |
+| `SonicBoomTest` | 音爆云全链路：阈值/窗口、锥体几何、簇与蓝图参数、形状种子与残块、远距外推（输出最长，163 条不变量） |
+| `CountermeasureTest` | **0.17.0 的干扰弹身份**：`0x8000` 号段隔离、捕获只消费一次、跨 tick 拒绝、同一次投放各拿各的 id、导弹标记↔干扰弹捕获不互相污染、无捕获即无身份 |
 
 ## 注意
 

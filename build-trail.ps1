@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 #  trail_rework  编译 + 打包脚本
 #  用法（在本文件所在目录打开 PowerShell）：
 #      powershell -NoProfile -ExecutionPolicy Bypass -File .\build-trail.ps1
@@ -6,13 +6,13 @@
 #  产物：dist\trail_rework-<Version>.jar
 # ============================================================================
 param(
-    # JDK 21 根目录（其下必须有 bin\javac.exe）；默认取 JAVA_HOME
+    # JDK 21 根目录（其下必须有 bin\javac.exe）；默认取 JAVA_HOME，再不行用 D:\java21\jdk-21.0.3
     [string]$Jdk = '',
     # Minecraft 的 libraries 目录（递归收集其中所有 .jar 当 classpath）
-    # libraries 目录：用 -Libs 或环境变量 MC_LIBS 指定（没有默认值）
-    [string]$Libs = $env:MC_LIBS,
+    # Minecraft 的 libraries 目录（没有默认值：用 -Libs 或环境变量 MC_LIBS 指定）
+    [string]$Libs = 'F:\航空学\.minecraft\libraries',
     # 输出 jar 的版本号（只影响文件名，不改 neoforge.mods.toml 里的版本）
-    [string]$Version = '0.16.2'
+    [string]$Version = '0.11.1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,13 +24,12 @@ $cls  = Join-Path $root 'build\trail_classes'
 $dist = Join-Path $root 'dist'
 
 # ---- 定位 JDK -------------------------------------------------------------
-# 顺序：$Jdk 参数 → %JAVA_HOME% → PATH 上的 java/javac → 报错
-if (-not $Jdk -and $env:JAVA_HOME) {
-    if (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe')) { $Jdk = $env:JAVA_HOME }
-}
 if (-not $Jdk) {
-    $found = Get-Command javac.exe -ErrorAction SilentlyContinue
-    if ($found) { $Jdk = Split-Path (Split-Path $found.Source -Parent) -Parent }
+    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+        $Jdk = $env:JAVA_HOME
+    } elseif (Test-Path 'D:\java21\jdk-21.0.3\bin\javac.exe') {
+        $Jdk = 'D:\java21\jdk-21.0.3'
+    }
 }
 $javac = if ($Jdk) { Join-Path $Jdk 'bin\javac.exe' } else { $null }
 if (-not $javac -or -not (Test-Path $javac)) {

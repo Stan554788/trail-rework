@@ -54,6 +54,21 @@ public final class TrailConfig {
    private static final Map<String, int[]> PARTICLE_LOG = new HashMap<>();
    private static final Map<Long, Integer> AERO_LIFETIME = new HashMap<>();
    private static Path aeroPath;
+   /**
+    * 0.20.2: aerodynamic emitters whose "smoker" (la yan qi) toggle is on, keyed by the store key
+    * ({@code aeroKey(uuid, blockPos)}). Absent = off, so a generator that was never toggled keeps the plain
+    * smooth ribbon. Client side only: the aero trail is a pure client visual.
+    */
+   private static final Map<Long, Boolean> AERO_SMOKER = new HashMap<>();
+   private static Path aeroSmokerPath;
+   /** 0.21.12: {@code aerodynamic.smoker} of the bundled default, used when the user config predates it. */
+   private static JsonObject bundledSmoker;
+   private static boolean bundledSmokerLoaded;
+   private static boolean smokerFallbackLogged;
+   /** Suffix appended to the base profile name to build the smoker variant ({@code aero+smoke}). */
+   private static final String SMOKER_SUFFIX = "+smoke";
+   /** The smoker variant of the aerodynamic profile, or null when the feature / the base is missing. */
+   private static TrailSettings smokerProfile;
 
    private static double suppressionRadius = 96.0;
    /** Everything that spawns this close to one of our ribbons is a leftover of the mod's own trail. */
@@ -74,6 +89,15 @@ public final class TrailConfig {
    private static double tipReachScale = 0.98;
    /** Ticks a tip takes to retract to the last sample once its emitter stops. */
    private static double tipRetractTicks = 2.0;
+   /**
+    * 0.20.9: time constant (ticks) of the filter that keeps the visible tip from stepping.
+    *
+    * <p>The emitter of an aerodynamic generator is sampled once per client tick, and the flight control pose it is
+    * taken from only advances at the body's own update rate, so the raw tip lands in jumps. The tip the renderer
+    * uses is therefore a decaying offset from that raw target: it keeps moving at the old speed across a jump and
+    * settles onto the new target in about one time constant. 0 = off (the tip is exactly the raw target).
+    */
+   private static double tipSmoothTicks = 1.5;
    private static final Set<String> CLEANUP_PROFILES = new HashSet<>();
    private static AeroSettings aero = new AeroSettings();
    private static TaovSettings taov = new TaovSettings();
@@ -292,6 +316,10 @@ public final class TrailConfig {
    }
 
    /** Ticks a stale tip takes to retract to the last sample instead of popping away. */
+   public static double tipSmoothTicks() {
+      return tipSmoothTicks;
+   }
+
    public static double tipRetractTicks() {
       return tipRetractTicks;
    }
@@ -332,6 +360,7 @@ public final class TrailConfig {
          }
 
          loadAeroLifetimes();
+         loadAeroSmoker();
          reload();
       } catch (Throwable error) {
          TrailRework.LOGGER.warn("[trail_rework] config init failed, using defaults", error);
@@ -362,6 +391,7 @@ public final class TrailConfig {
          if (modified != stamp) {
             stamp = modified;
             loadAeroLifetimes();
+            loadAeroSmoker();
          reload();
             TrailRework.LOGGER.info(
                "[trail_rework] config reloaded: {} profile(s), {} rule(s), {} trail-source particle(s), {} suppressed particle(s), {} explosion particle(s)",
@@ -515,45 +545,16 @@ public final class TrailConfig {
       MissileTrailLink.sampleVirtual(level, virtualTrail.profile, exhaust, level1);
    }
 
-   /** Fire control's virtual countermeasure: keep only our flare ribbon and star. */
+   /**
+    * Fire control's virtual countermeasure: one ribbon per flare, identity first.
+    *
+    * <p>0.17.x moved the whole (flare only) policy to {@link CountermeasureFeed}: the flare's proxy entity is
+    * captured at the generation point ({@code CountermeasureIdentityMixin}), so one flare is always one ribbon.
+    * The old geometric attribution and the "nearest free chain" guess are gone - those two are what made two
+    * flares of one burst swap ribbons every tick (back and forth) and eventually merge into a single track.
+    */
    public static void onVirtualCountermeasure(net.minecraft.client.multiplayer.ClientLevel level, net.minecraft.world.phys.Vec3 position) {
-      if (level == null || position == null) {
-         return;
-      }
-
-      // identity first: a virtual flare still has a proxy entity, so its ribbon lives under that id and a
-      // salvo can never weave two flares together
-      long owner = EmitterIndex.ownerKeyAt(position.x, position.y, position.z);
-      if (owner != 0L) {
-         TrailApi.pushInIdentity(level, owner, "flare", position, 1.0, 1.0, -1.0, -1, 0.0, -1.0);
-         return;
-      }
-
-      if (countermeasureNear(level, position, 8.0)) {
-         return;
-      }
-
-      ParticleTrailFeed.feedFlare(level, "flare", position.x, position.y, position.z);
-   }
-
-   private static boolean countermeasureNear(net.minecraft.client.multiplayer.ClientLevel level, net.minecraft.world.phys.Vec3 position, double radius) {
-      double limit = radius * radius;
-      for (net.minecraft.world.entity.Entity entity : level.entitiesForRendering()) {
-         if (entity == null) {
-            continue;
-         }
-
-         ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
-         if (key == null || !key.getPath().contains("countermeasure")) {
-            continue;
-         }
-
-         if (entity.position().distanceToSqr(position) <= limit) {
-            return true;
-         }
-      }
-
-      return false;
+      CountermeasureFeed.sample(level, position);
    }
 
    public static int statMatched() {
@@ -877,6 +878,59 @@ public final class TrailConfig {
       }
    }
 
+   /**
+    * 0.21.12：这份配置该用哪个 {@code aerodynamic.smoker} 块。
+    *
+    * <p>0.20.2 之后的配置文件里才有这个块。用**旧版本 config** 的人（配置文件还在，只是没有新键）读出来是
+    * 「这个功能不存在」，于是界面上那一行显示「停用」—— 朋友装上去看到的就是这个。现在缺块时用 jar 里
+    * 自带默认配置的那一块顶上：功能可用、数值就是出货默认值，用户那份文件不用动。
+    *
+    * @param aeroJson 配置里的 {@code aerodynamic} 对象
+    * @return 实际使用的 smoker 块；null = 连默认配置都读不到（那就真的停用）
+    */
+   static JsonObject smokerBlock(JsonObject aeroJson) {
+      if (aeroJson != null && aeroJson.has("smoker") && aeroJson.get("smoker").isJsonObject()) {
+         return aeroJson.getAsJsonObject("smoker");
+      }
+
+      JsonObject fallback = bundledSmokerBlock();
+      if (fallback != null && !smokerFallbackLogged) {
+         smokerFallbackLogged = true;
+         TrailRework.LOGGER.info(
+            "[trail_rework] {} has no aerodynamic.smoker block (it was written by an older version), so the shipped"
+               + " one is used - the feature works, but the other keys in that file are their old values. Delete"
+               + " that file to get the whole current default config.",
+            path == null ? "the config" : path.getFileName().toString()
+         );
+      }
+
+      return fallback;
+   }
+
+   /** jar 里那份 {@code trail_rework.default.json} 的 {@code aerodynamic.smoker}（只读一次）。 */
+   private static JsonObject bundledSmokerBlock() {
+      if (bundledSmokerLoaded) {
+         return bundledSmoker;
+      }
+
+      bundledSmokerLoaded = true;
+      try (java.io.InputStream stream = TrailConfig.class.getResourceAsStream("/trail_rework.default.json")) {
+         if (stream == null) {
+            return null;
+         }
+
+         JsonObject root = JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
+         JsonObject aero = root.getAsJsonObject("aerodynamic");
+         if (aero != null && aero.has("smoker") && aero.get("smoker").isJsonObject()) {
+            bundledSmoker = aero.getAsJsonObject("smoker");
+         }
+      } catch (Throwable ignored) {
+         // 读不到就当没有：拉烟器整块停用，其它一切照旧
+      }
+
+      return bundledSmoker;
+   }
+
    private static void reload() {
       try {
          String raw = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
@@ -903,6 +957,7 @@ public final class TrailConfig {
       PROTECTED_TYPES.clear();
       EXPLOSION_HINTS.clear();
       aero = new AeroSettings();
+      smokerProfile = null;
       taov = new TaovSettings();
       explosion = new ExplosionSettings();
       sonicBoom = new SonicBoomSettings();
@@ -931,6 +986,7 @@ public final class TrailConfig {
       tipSmoothing = Math.max(0.0, Math.min(1.0, TrailSettings.readDouble(json, "tip_smoothing", tipSmoothing)));
       tipReachScale = Math.max(0.5, Math.min(1.0, TrailSettings.readDouble(json, "tip_reach_scale", tipReachScale)));
       tipRetractTicks = Math.max(0.5, Math.min(10.0, TrailSettings.readDouble(json, "tip_retract_ticks", tipRetractTicks)));
+      tipSmoothTicks = Math.max(0.0, Math.min(10.0, TrailSettings.readDouble(json, "tip_smooth_ticks", tipSmoothTicks)));
       for (JsonElement element : readArray(json, "cleanup_profiles")) {
          try {
             CLEANUP_PROFILES.add(element.getAsString());
@@ -951,12 +1007,28 @@ public final class TrailConfig {
          aero.useBlockColor = TrailSettings.readBoolean(aeroJson, "use_block_color", aero.useBlockColor);
          aero.referenceThickness = Math.max(1.0E-4, TrailSettings.readDouble(aeroJson, "reference_thickness", aero.referenceThickness));
          aero.referenceAlpha = Math.max(1.0, TrailSettings.readDouble(aeroJson, "reference_alpha", aero.referenceAlpha));
-         aero.trailOffset = Math.max(0.0, Math.min(32.0, TrailSettings.readDouble(aeroJson, "trail_offset", aero.trailOffset)));
+         // 0.21.10: negative = the smoke starts IN FRONT of the generator (blocks along the heading)
+         aero.trailOffset = Math.max(-32.0, Math.min(32.0, TrailSettings.readDouble(aeroJson, "trail_offset", aero.trailOffset)));
          aero.speedSmoothing = Math.max(0.02, Math.min(1.0, TrailSettings.readDouble(aeroJson, "speed_smoothing", aero.speedSmoothing)));
          aero.speedHysteresis = Math.max(0.1, Math.min(1.0, TrailSettings.readDouble(aeroJson, "speed_hysteresis", aero.speedHysteresis)));
          aero.speedReleaseTicks = Math.max(
             0, Math.min(40, (int)TrailSettings.readDouble(aeroJson, "speed_release_ticks", (double)aero.speedReleaseTicks))
          );
+         // 0.21.12: 旧配置文件里可能还没有 smoker 块，那时用 jar 里默认配置的那一块（见 smokerBlock）
+         JsonObject smokerJson = smokerBlock(aeroJson);
+         if (smokerJson != null) {
+            aero.smoker.configured = true;
+            aero.smoker.enabled = TrailSettings.readBoolean(smokerJson, "enabled", aero.smoker.enabled);
+
+            // 0.21.10: negative = the smoker's smoke starts that many blocks in front of the generator
+            aero.smoker.trailOffsetExtra = Math.max(-16.0, Math.min(16.0, TrailSettings.readDouble(smokerJson, "trail_offset_extra", aero.smoker.trailOffsetExtra)));
+            if (smokerJson.has("profile")) {
+               aero.smoker.profile = smokerJson.get("profile").getAsString();
+            }
+
+            // the rest of that object is a normal profile block: read onto a copy of the base profile below
+            aero.smoker.detail = smokerJson;
+         }
       }
 
       if (json.has("taov_rocket_trail") && json.get("taov_rocket_trail").isJsonObject()) {
@@ -994,7 +1066,7 @@ public final class TrailConfig {
          }
          sonicBoom.radiusScale = Math.max(0.01, Math.min(10.0, TrailSettings.readDouble(boomJson, "radius_scale", sonicBoom.radiusScale)));
          sonicBoom.lengthScale = Math.max(0.1, Math.min(10.0, TrailSettings.readDouble(boomJson, "length_scale", sonicBoom.lengthScale)));
-         sonicBoom.sizeMultiplier = Math.max(0.1, Math.min(20.0, TrailSettings.readDouble(boomJson, "size_multiplier", sonicBoom.sizeMultiplier)));
+         // 0.19.0: size_multiplier removed (it was the 0.8.2 shrink-to-0.75 tweak, from before the adjuster)
          sonicBoom.minRadius = Math.max(0.25, Math.min(256.0, TrailSettings.readDouble(boomJson, "min_radius", sonicBoom.minRadius)));
          sonicBoom.maxRadius = Math.max(1.0, Math.min(512.0, TrailSettings.readDouble(boomJson, "max_radius", sonicBoom.maxRadius)));
          // 0.9.0锛氬鍛芥敼鎴?10~15 绉掗殢鏈猴紝鍙﹀澶氫簡銆岄暱鍑?/ 鏁ｆ帀銆嶄袱娈垫椂闂达紙lifetime_ticks / fade_start 宸插簾寮冿級
@@ -1021,7 +1093,11 @@ public final class TrailConfig {
          sonicBoom.sizeScale = Math.max(0.1, Math.min(10.0, TrailSettings.readDouble(boomJson, "size_scale", sonicBoom.sizeScale)));
          sonicBoom.apexOffset = Math.max(0.0, Math.min(4.0, TrailSettings.readDouble(boomJson, "apex_offset", sonicBoom.apexOffset)));
          sonicBoom.baseOffset = Math.max(-4.0, Math.min(0.0, TrailSettings.readDouble(boomJson, "base_offset", sonicBoom.baseOffset)));
-         sonicBoom.forwardOffset = Math.max(-64.0, Math.min(64.0, TrailSettings.readDouble(boomJson, "forward_offset", sonicBoom.forwardOffset)));
+         // 0.19.0: forward_offset removed (it was the 0.8.2 "4 blocks forward" tweak, zeroed in 0.12.0)
+         // 0.18.0: 音爆云高度（世界 Y 偏移，正数向上），滑块范围一样是 ±32
+         sonicBoom.heightOffset = Math.max(-32.0, Math.min(32.0, TrailSettings.readDouble(boomJson, "height_offset", sonicBoom.heightOffset)));
+         // 0.19.1: preview-only forward compensation (blocks along the cone axis), see the field javadoc
+         sonicBoom.previewForwardBias = Math.max(-8.0, Math.min(8.0, TrailSettings.readDouble(boomJson, "preview_forward_bias", sonicBoom.previewForwardBias)));
          sonicBoom.axialSteps = Math.max(2, Math.min(32, (int)TrailSettings.readDouble(boomJson, "axial_steps", (double)sonicBoom.axialSteps)));
          sonicBoom.alpha = Math.max(0, Math.min(255, (int)TrailSettings.readDouble(boomJson, "alpha", (double)sonicBoom.alpha)));
          // 0.8.6锛氭祿搴︾敱閿ュ皷鍒伴敟鍙ｅ彉娴?+ 澶栭儴缇藉寲
@@ -1229,6 +1305,9 @@ public final class TrailConfig {
          PROFILES.put(entry.getKey(), settings);
       }
 
+      // 0.20.2: the smoker variant is derived from a finished profile, so it has to run after the loop above
+      buildSmokerProfile();
+
       for (JsonElement element : readArray(json, "suppress_particles")) {
          try {
             ParticleType<?> type = BuiltInRegistries.PARTICLE_TYPE.get(ResourceLocation.parse(element.getAsString()));
@@ -1412,11 +1491,150 @@ public final class TrailConfig {
       }
    }
 
-   public static TrailSettings profile(String name) {
-      return PROFILES.get(name);
+   // ------------------------------------------------------------------
+   // 0.20.2 smoker ("la yan qi") for the aerodynamic trail creator
+   // ------------------------------------------------------------------
+
+   /**
+    * Builds the smoker variant of the aerodynamic profile.
+    *
+    * <p>It is a <b>copy</b> of the base profile (tip taper, length gradient, widths, colours, lifetime, ...)
+    * with the {@code aerodynamic.smoker} block read on top, so the smoker can only add detail: puff clumps,
+    * ribbon lumpiness and the spreading dissolve. Anything the block does not mention keeps the base value,
+    * which is what keeps the pointed-nose / thick-tail silhouette identical.
+    */
+   private static void buildSmokerProfile() {
+      smokerProfile = null;
+      AeroSettings settings = aero;
+      if (settings == null || settings.smoker == null || !settings.smoker.enabled || !settings.smoker.configured) {
+         return;
+      }
+
+      String base = settings.smoker.profile == null || settings.smoker.profile.isBlank()
+         ? settings.profile
+         : settings.smoker.profile;
+      TrailSettings source = base == null ? null : PROFILES.get(base);
+      if (source == null) {
+         TrailRework.LOGGER.warn("[trail_rework] aerodynamic.smoker references unknown profile '{}'", base);
+         return;
+      }
+
+      TrailSettings derived = source.copy();
+      try {
+         if (settings.smoker.detail != null) {
+            derived.read(settings.smoker.detail);
+         }
+      } catch (Throwable error) {
+         TrailRework.LOGGER.warn("[trail_rework] aerodynamic.smoker block ignored ({})", error.toString());
+      }
+
+      derived.name = base + SMOKER_SUFFIX;
+      PROFILES.put(derived.name, derived);
+      smokerProfile = derived;
    }
 
-   public static Map<String, TrailSettings> profiles() {
+   /** The profile name a aerodynamic sample of this emitter has to be pushed with. */
+   public static String aeroProfileName(long key) {
+      TrailSettings smoke = smokerProfile;
+      return smoke != null && aeroSmoker(key) ? smoke.name : aero.profile;
+   }
+
+   /** True when this emitter pulls smoke. Off unless it was switched on, so nothing changes by accident. */
+   public static boolean aeroSmoker(long key) {
+      return Boolean.TRUE.equals(AERO_SMOKER.get(key));
+   }
+
+   /** True when the feature itself is available (config enabled + the base profile exists). */
+   public static boolean aeroSmokerFeature() {
+      return smokerProfile != null;
+   }
+
+   /** The derived smoker profile, or null when the feature is off. */
+   public static TrailSettings aeroSmokerProfile() {
+      return smokerProfile;
+   }
+
+   /** 0.21.0: extra blocks this emitter's smoke starts behind the generator (0 = not a smoker). */
+   public static double aeroSmokerOffset(long key) {
+      AeroSettings settings = aero();
+      if (settings == null || settings.smoker == null || !settings.smoker.configured) {
+         return 0.0;
+      }
+
+      return Boolean.TRUE.equals(AERO_SMOKER.get(key)) ? settings.smoker.trailOffsetExtra : 0.0;
+   }
+
+   public static int aeroSmokerCount() {
+      int on = 0;
+      for (Boolean value : AERO_SMOKER.values()) {
+         if (Boolean.TRUE.equals(value)) {
+            on++;
+         }
+      }
+
+      return on;
+   }
+
+   /** Flips the toggle of one emitter and persists it; returns the new state. */
+   public static boolean toggleAeroSmoker(long key) {
+      boolean next = !aeroSmoker(key);
+      if (AERO_SMOKER.size() > 512) {
+         AERO_SMOKER.clear();
+      }
+
+      AERO_SMOKER.put(key, next);
+      saveAeroSmoker();
+      return next;
+   }
+
+   /**
+    * Store key of one aerodynamic emitter: {@code sub level uuid ^ block pos}, exactly the key the takeover
+    * in {@code AerodynamicTrailFxMixin} pushes its samples with (and therefore the key {@link TrailStore} uses).
+    */
+   public static long aeroKey(java.util.UUID id, net.minecraft.core.BlockPos pos) {
+      return id.getMostSignificantBits()
+         ^ Long.rotateLeft(id.getLeastSignificantBits(), 21)
+         ^ Long.rotateLeft(pos.asLong(), 7);
+   }
+
+   private static void loadAeroSmoker() {
+      try {
+         aeroSmokerPath = FMLPaths.CONFIGDIR.get().resolve("trail_rework_aero_smoker.json");
+         AERO_SMOKER.clear();
+         if (!Files.exists(aeroSmokerPath)) {
+            return;
+         }
+
+         String raw = new String(Files.readAllBytes(aeroSmokerPath), StandardCharsets.UTF_8);
+         for (Map.Entry<String, JsonElement> entry : JsonParser.parseString(raw).getAsJsonObject().entrySet()) {
+            try {
+               AERO_SMOKER.put(Long.parseLong(entry.getKey()), entry.getValue().getAsBoolean());
+            } catch (Throwable ignored) {
+            }
+         }
+      } catch (Throwable ignored) {
+      }
+   }
+
+   private static void saveAeroSmoker() {
+      try {
+         if (aeroSmokerPath == null) {
+            aeroSmokerPath = FMLPaths.CONFIGDIR.get().resolve("trail_rework_aero_smoker.json");
+         }
+
+         JsonObject json = new JsonObject();
+         for (Map.Entry<Long, Boolean> entry : AERO_SMOKER.entrySet()) {
+            json.addProperty(Long.toString(entry.getKey()), entry.getValue());
+         }
+
+         Files.write(aeroSmokerPath, json.toString().getBytes(StandardCharsets.UTF_8));
+      } catch (Throwable ignored) {
+      }
+   }
+
+   public static TrailSettings profile(String name) {
+      return PROFILES.get(name);
+   }   public static Map<String, TrailSettings> profiles() {
       return PROFILES;
    }
 
@@ -1450,6 +1668,32 @@ public final class TrailConfig {
       public double speedHysteresis = 0.85;
       /** How many ticks a running trail survives inside the hysteresis band before it stops. */
       public int speedReleaseTicks = 4;
+      /** 0.20.2 smoker ("la yan qi"): the detail block layered on top of the base profile. */
+      public SmokerSettings smoker = new SmokerSettings();
+   }
+
+   /**
+    * 0.20.2: the {@code aerodynamic.smoker} block.
+    *
+    * <p>{@code enabled} is the feature switch (false = the GUI row does nothing and no emitter can pull
+    * smoke), {@code profile} is the profile whose shape is copied ("" = {@code aerodynamic.profile}) and
+    * {@code detail} is the raw JSON, read onto that copy with the normal profile reader - so every key a
+    * profile understands can be overridden here, and nothing else can be.
+    */
+   public static final class SmokerSettings {
+      public boolean enabled = true;
+      public String profile = "";
+      public JsonObject detail = new JsonObject();
+      /**
+       * True when the config file actually carries an {@code aerodynamic.smoker} object.
+       *
+       * <p>A config written before 0.20.2 has none, and a missing block must mean "this build has no smoker"
+       * rather than "smoker with all defaults" - otherwise the GUI row would offer a switch that changes
+       * nothing. Delete the block to turn the whole feature off.
+       */
+      public boolean configured = false;
+      /** 0.21.0: extra blocks this smoker's emission point is pushed back (added to aerodynamic.trail_offset). */
+      public double trailOffsetExtra = 0.0;
    }
 
    public static final class TaovSettings {
@@ -1541,8 +1785,7 @@ public final class TrailConfig {
       public double radiusScale = 0.26;
       public double minRadius = 2.5;
       public double maxRadius = 14.0;
-      /** 鍏ㄥ眬灏哄鍊嶇巼锛?.0 = 鍜屽師鐗堢矑瀛愪簯涓€鏍峰ぇ锛?.8.2 璧烽粯璁?0.75锛夈€?*/
-      public double sizeMultiplier = 0.75;
+      // 0.19.0: size_multiplier removed - the factory cloud is the original cloud, the adjuster owns the size.
       /** 閿ラ暱 = 閿ュ彛鍗婂緞 脳 杩欎釜姣斾緥銆?*/
       public double lengthScale = 0.78;
       /**
@@ -1644,13 +1887,29 @@ public final class TrailConfig {
       public double apexOffset = 0.54;
       /** 閿ュ簳鍦ㄩ敋鐐瑰悗鏂?= 閿ラ暱 脳 size_scale 脳 杩欎釜鍊硷紙鍘熺増鏄?-0.46锛屼簬鏄€昏法搴︽濂?1.1 涓敟闀匡級銆?*/
       public double baseOffset = -0.46;
+      // 0.19.0: forward_offset removed (0.8.2 shifted the cone 4 blocks forward, 0.12.0 zeroed it, 0.19.0 deleted it).
+      // A cluster forward shift now comes from the adjuster only (SonicProfiles.Profile.forward, factory 0.0).
       /**
-       * 鏁翠釜閿ユ部閿ュ皷鏂瑰悜鍓嶇Щ澶氬皯鏍硷紙0.8.2 璧烽粯璁?4.0锛夈€?
+       * 0.18.0: world Y offset of the cloud anchor (blocks, positive = up).
        *
-       * <p>閿氱偣鍙栫殑鏄墿鐞嗕綋澶栨帴鐩掍腑蹇冿紝鑰屾満浣撱€佸彂鍔ㄦ満鍠峰彛銆佹縺娉㈤敟鍏跺疄鍦ㄩ噸蹇冧箣鍓嶏紝鎵€浠ュ師浣嶇疆鐪嬭捣鏉ャ€屽亸鍚庛€嶃€?
-       * 杩欎釜鍋忕Щ鍔犲湪**浣撳眬閮ㄥ潗鏍?*閲岋紝璺熺潃鏈轰綋涓€璧疯浆銆?
+       * <p>Applied where the anchor is picked (server fire / client fire / adjuster preview), so the cloud can be
+       * lifted or dropped without touching the cone geometry or the body pose. The adjuster slider stores the
+       * per-cluster value in {@link SonicProfiles}; this one is the factory default for clusters nobody edited.
        */
-      public double forwardOffset = 0.0;
+      public double heightOffset = 0.0;
+      /**
+       * 0.19.1: preview-only forward compensation (blocks, along the cone axis, toward the tip).
+       *
+       * <p>This is a *rendering* nudge, not a cloud parameter. The real cloud's visible mass reads about two
+       * blocks ahead of its anchor (the assembly animation grows the pieces out of the tip during the first
+       * second), so a preview drawn exactly on the anchor looks like it sits behind the real cloud - which is
+       * what the user measured. The value is added to the preview's forward shift ONLY: {@code SonicCone.spawn},
+       * the server packet, the blueprint NBT and the per-cluster profile never read it, so it cannot move or
+       * scale a real cloud, and it cannot leak into the save file.
+       *
+       * <p>0 = preview sits exactly on the anchor (0.18.0 behaviour). Negative pulls the preview backwards.
+       */
+      public double previewForwardBias = 2.0;
       /** 娌胯酱鍚戠殑鍦堟暟锛岃秺澶ч€忔槑搴?棰滆壊鐨勬笎鍙樿秺缁嗐€?*/
       public int axialSteps = 10;
       /** 閿ラ潰鍩虹涓嶉€忔槑搴?0..255锛堝師鐗堢矑瀛愮殑鍩哄噯灏辨槸 118锛夈€?.9.2 璧?236 = 娴撳害缈诲€嶃€?*/

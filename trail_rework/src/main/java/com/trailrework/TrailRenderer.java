@@ -35,6 +35,19 @@ import org.joml.Matrix4fStack;
  */
 public final class TrailRenderer {
    private static final double MAX_SECONDARY_DISTANCE_SQUARED = 65536.0;
+   /** 0.20.7: safety cap for the blobs one segment may get (see {@link #puffCount}). */
+   private static final int MAX_PUFFS_PER_SEGMENT = 48;
+   /** 0.21.3: safety cap for the arc grid of one plume (see {@link #renderPuffStations}). */
+   private static final int MAX_PUFF_STATIONS = 4096;
+   /** 0.21.3: 上一帧弧长布点的覆盖范围（诊断 / 无头测试用，每帧只写几个 double）。 */
+   static int lastStations;
+   static double lastStationFrom = Double.NaN;
+   static double lastStationTo = Double.NaN;
+   static double lastStationHead = Double.NaN;
+   static double lastStationTail = Double.NaN;
+   /** 0.21.3: 上一帧真正画出来的弧长（顺序 = 从尖头往尾巴）；无头测试用它验证「只增不减、从不改位置」。 */
+   static final double[] lastArcs = new double[MAX_PUFF_STATIONS];
+   static int lastArcCount;
 
    private TrailRenderer() {
    }
@@ -151,9 +164,11 @@ public final class TrailRenderer {
       }
 
       // fire control draws "virtual" countermeasures without a real entity, so their flare only exists
-      // as a ribbon; put the star at the newest sample of every flare ribbon as well.
+      // as a ribbon; put the star at the newest sample of every flare ribbon that owns an identity. The
+      // identity-less fallback ribbons are one short ribbon per sample, and a star on each of them would
+      // be a field of stars, so they are skipped on purpose.
       for (TrailStore.Trail trail : TrailStore.view().values()) {
-         if (!"flare".equals(trail.settings().name)) {
+         if (!"flare".equals(trail.settings().name) || !trail.identity()) {
             continue;
          }
 
@@ -239,20 +254,76 @@ public final class TrailRenderer {
     * cotton wool. Six sectors is the smallest count at which the six fold symmetry of the ramp disappears
     * behind the falloff it describes.
     */
-   private static void puffBlob(Matrix4f matrix, VertexConsumer consumer, Vec3 center, Vec3 camera, double size, int color, int alpha) {
-      Vec3 look = camera.subtract(center);
-      if (look.lengthSqr() < 1.0E-6 || alpha <= 0 || size < 1.0E-3) {
+   /**
+    * A soft smoke puff: a fan of wedges whose alpha falls from the centre to the rim.
+    *
+    * <p>A plain billboard quad carries the same alpha in all four corners, so at missile scale it reads as
+    * a chip of paper rather than smoke - that is the "made of flat faces" look. Two rings of wedges keep
+    * the same visual weight in the middle while the boundary goes to zero, so a plume reads as a column of
+    * cotton wool. Six sectors is the smallest count at which the six fold symmetry of the ramp disappears
+    * behind the falloff it describes.
+    *
+    * <p>0.20.8: {@code shape} (profiles.*.puff_shape, 0 = off) breaks that regularity for every blob: the fan is
+    * rotated, squashed on two independent billboard axes, the inner ring ratio moves, and every vertex is pushed
+    * around a little in angle and radius. All of it comes from {@code shapeSeed}, so one blob keeps its own
+    * silhouette on every frame of its life while no two blobs look alike. At 0 the rotation, both squash factors
+    * and every vertex offset collapse back to the old regular hexagon, bit for bit.
+    */
+   private static void puffBlob(
+      Matrix4f matrix,
+      VertexConsumer consumer,
+      double x,
+      double y,
+      double z,
+      Vec3 camera,
+      double size,
+      int color,
+      int alpha,
+      long shapeSeed,
+      double shape
+   ) {
+      double lx = camera.x - x;
+      double ly = camera.y - y;
+      double lz = camera.z - z;
+      double lookSquared = lx * lx + ly * ly + lz * lz;
+      if (lookSquared < 1.0E-6 || alpha <= 0 || size < 1.0E-3) {
          return;
       }
 
-      Vec3 forward = look.normalize();
-      Vec3 right = forward.cross(new Vec3(0.0, 1.0, 0.0));
-      if (right.lengthSqr() < 1.0E-6) {
-         right = forward.cross(new Vec3(1.0, 0.0, 0.0));
+      double inverse = 1.0 / Math.sqrt(lookSquared);
+      double fx = lx * inverse;
+      double fy = ly * inverse;
+      double fz = lz * inverse;
+      // right = forward x (0,1,0); a vertical look direction falls back to forward x (1,0,0)
+      double rx = -fz;
+      double ry = 0.0;
+      double rz = fx;
+      double rightLength = Math.sqrt(rx * rx + rz * rz);
+      if (rightLength < 1.0E-3) {
+         rx = 0.0;
+         ry = fz;
+         rz = -fy;
+         rightLength = Math.sqrt(ry * ry + rz * rz);
+         if (rightLength < 1.0E-3) {
+            return;
+         }
       }
 
-      right = right.normalize();
-      Vec3 up = right.cross(forward).normalize();
+      rx /= rightLength;
+      ry /= rightLength;
+      rz /= rightLength;
+      // up = right x forward
+      double ux = ry * fz - rz * fy;
+      double uy = rz * fx - rx * fz;
+      double uz = rx * fy - ry * fx;
+      double upLength = Math.sqrt(ux * ux + uy * uy + uz * uz);
+      if (upLength < 1.0E-3) {
+         return;
+      }
+
+      ux /= upLength;
+      uy /= upLength;
+      uz /= upLength;
 
       int ringAlpha = (int)Math.round(alpha * 0.82);
       if (ringAlpha <= 1) {
@@ -260,24 +331,101 @@ public final class TrailRenderer {
       }
 
       final int sectors = 6;
-      final double innerRadius = 0.58;
       double radius = size * 0.5;
-      double step = Math.PI * 2.0 / (double)sectors;
+      double rotation = 0.0;
+      double squashX = 1.0;
+      double squashY = 1.0;
+      double innerRatio = 0.58;
+      if (shape > 0.0) {
+         rotation = shape * Math.PI * 2.0 * unit(shapeSeed * 7L);
+         squashX = 1.0 + shape * (0.34 * unit(shapeSeed * 11L) - 0.12);
+         squashY = 1.0 + shape * (0.34 * unit(shapeSeed * 13L) - 0.12);
+         innerRatio = 0.58 + shape * (0.20 * unit(shapeSeed * 17L) - 0.10);
+      }
+
       for (int sector = 0; sector < sectors; sector++) {
-         double first = sector * step;
-         double second = (sector + 1) * step;
-         Vec3 dirFirst = right.scale(Math.cos(first)).add(up.scale(Math.sin(first)));
-         Vec3 dirSecond = right.scale(Math.cos(second)).add(up.scale(Math.sin(second)));
-         Vec3 innerFirst = center.add(dirFirst.scale(radius * innerRadius));
-         Vec3 innerSecond = center.add(dirSecond.scale(radius * innerRadius));
-         Vec3 rimFirst = center.add(dirFirst.scale(radius));
-         Vec3 rimSecond = center.add(dirSecond.scale(radius));
+         // per VERTEX values, shared by the two sectors that meet there, so the silhouette stays closed
+         double angleFirst = puffVertexAngle(shapeSeed, sector, sectors, rotation, shape);
+         double angleSecond = puffVertexAngle(shapeSeed, sector + 1, sectors, rotation, shape);
+         double rimFirst = radius * puffVertexRadius(shapeSeed, sector, shape);
+         double rimSecond = radius * puffVertexRadius(shapeSeed, sector + 1, shape);
+         double innerFirst = rimFirst * innerRatio;
+         double innerSecond = rimSecond * innerRatio;
+         double cosFirst = Math.cos(angleFirst) * squashX;
+         double sinFirst = Math.sin(angleFirst) * squashY;
+         double cosSecond = Math.cos(angleSecond) * squashX;
+         double sinSecond = Math.sin(angleSecond) * squashY;
+         // direction on the billboard: right * cos + up * sin
+         double dirFirstX = rx * cosFirst + ux * sinFirst;
+         double dirFirstY = ry * cosFirst + uy * sinFirst;
+         double dirFirstZ = rz * cosFirst + uz * sinFirst;
+         double dirSecondX = rx * cosSecond + ux * sinSecond;
+         double dirSecondY = ry * cosSecond + uy * sinSecond;
+         double dirSecondZ = rz * cosSecond + uz * sinSecond;
 
          // solid core: centre -> inner ring
-         quad(matrix, consumer, center, color, alpha, innerFirst, color, ringAlpha, innerSecond, color, ringAlpha, center, color, alpha);
+         quad(
+            matrix,
+            consumer,
+            x,
+            y,
+            z,
+            color,
+            alpha,
+            x + dirFirstX * innerFirst,
+            y + dirFirstY * innerFirst,
+            z + dirFirstZ * innerFirst,
+            color,
+            ringAlpha,
+            x + dirSecondX * innerSecond,
+            y + dirSecondY * innerSecond,
+            z + dirSecondZ * innerSecond,
+            color,
+            ringAlpha,
+            x,
+            y,
+            z,
+            color,
+            alpha
+         );
          // soft skirt: inner ring -> transparent rim
-         quad(matrix, consumer, innerFirst, color, ringAlpha, rimFirst, color, 0, rimSecond, color, 0, innerSecond, color, ringAlpha);
+         quad(
+            matrix,
+            consumer,
+            x + dirFirstX * innerFirst,
+            y + dirFirstY * innerFirst,
+            z + dirFirstZ * innerFirst,
+            color,
+            ringAlpha,
+            x + dirFirstX * rimFirst,
+            y + dirFirstY * rimFirst,
+            z + dirFirstZ * rimFirst,
+            color,
+            0,
+            x + dirSecondX * rimSecond,
+            y + dirSecondY * rimSecond,
+            z + dirSecondZ * rimSecond,
+            color,
+            0,
+            x + dirSecondX * innerSecond,
+            y + dirSecondY * innerSecond,
+            z + dirSecondZ * innerSecond,
+            color,
+            ringAlpha
+         );
       }
+   }
+
+   /** 0.20.8: angle of one vertex of a puff fan (random rotation plus a per vertex jitter when shape > 0). */
+   private static double puffVertexAngle(long seed, int vertex, int sectors, double rotation, double shape) {
+      double step = Math.PI * 2.0 / (double)sectors;
+      double jitter = shape <= 0.0 ? 0.0 : (unit(seed * 0x9E37_79B1L + vertex * 0xC2B2_AE35L) - 0.5) * step * 0.70 * shape;
+      return vertex * step + rotation + jitter;
+   }
+
+   /** 0.20.8: radius multiplier of one vertex of a puff fan (exactly 1.0 when shape is 0). */
+   private static double puffVertexRadius(long seed, int vertex, double shape) {
+      return shape <= 0.0 ? 1.0 : 1.0 + shape * (0.60 * unit(seed * 0x85EB_CA6BL + vertex * 0x27D4_EB2DL) - 0.30);
    }
 
    private static void billboard(Matrix4f matrix, VertexConsumer consumer, Vec3 center, Vec3 camera, double size, int color, int alpha) {
@@ -331,9 +479,6 @@ public final class TrailRenderer {
       boolean byLength = settings.extent == TrailSettings.Extent.LENGTH;
       boolean byLengthGradient = settings.gradient == TrailSettings.Gradient.LENGTH;
       double length = Math.max(1.0E-4, trail.maxLength());
-      // arc length travelled up to the newest sample, in blocks. Valid for both modes: the per sample
-      // cumulative distance is absolute, so "distance behind the emitter" never depends on the clock.
-      double totalDistance = samples[count - 1].cumulativeDistance();
       double lifetime = Math.max(1.0, trail.lifetimeTicks());
       double maxDistanceSquared = settings.renderDistance * settings.renderDistance;
       double ramp = Math.max(0.5, settings.rampLength);
@@ -342,46 +487,36 @@ public final class TrailRenderer {
       // density there come from the distance behind the emitter alone.
       double grow = byLengthGradient ? 1.0 : trail.grow(now);
 
-      Vec3[] positions = new Vec3[count];
-      Vec3[] tangents = new Vec3[count];
-      Vec3[] sides = new Vec3[count];
-      double[] parameters = new double[count];
-      double[] ages = new double[count];
-      double[] widthFactors = new double[count];
-      double[] alphaFactors = new double[count];
+      // one extra slot (the live tip) is used by the puff field, see the "sub tick sample" block below
+      int slots = count + 1;
+      Vec3[] positions = new Vec3[slots];
+      Vec3[] tangents = new Vec3[slots];
+      Vec3[] sides = new Vec3[slots];
+      // 0.20.5: camera facing side of every puff (see the puff placement below)
+      double[] puffSides = new double[slots * 3];
+      double[] parameters = new double[slots];
+      double[] ages = new double[slots];
+      double[] widthFactors = new double[slots];
+      double[] alphaFactors = new double[slots];
+      // 0.20.2: per ribbon salt for the width lumpiness (ribbon_wobble). Exactly 1.0 for profiles that keep it
+      // at 0, so the smooth aero / missile / flare ribbons are bit for bit what they were.
+      long lumpSalt = trail.key();
 
       for (int index = 0; index < count; index++) {
          positions[index] = samples[index].renderPosition(now);
-         ages[index] = Math.max(0.0, now - samples[index].createdAt());
-         if (byLengthGradient) {
-            // 0 at the emitter, 1 at ramp_length blocks behind it, 1 beyond (smooth clamp, no jump).
-            // The exponent shapes the approach: above 1 the first blocks stay a thin faint thread and only
-            // what has fallen further behind thickens, so a fresh trail is pulled out thin and grows from
-            // the back instead of a fully formed cone appearing at once.
-            double behind = Math.max(0.0, totalDistance - samples[index].cumulativeDistance());
-            double u = Math.min(1.0, behind / ramp);
-            parameters[index] = Math.pow(u, Math.max(0.1, settings.rampExponent));
-            // the tail dissolves: density falls while the smoke spreads (width grows), both smooth
-            double lifeFraction = ages[index] / lifetime;
-            alphaFactors[index] = settings.lifeFade(lifeFraction);
-            // taper: 0 at the generation point, 1 once `taper_length` blocks behind it -> pointed start that
-            // joins the 40 block gradient without a step
-            widthFactors[index] = settings.dissolveWiden(lifeFraction) * settings.taper(behind);
-         } else {
-            parameters[index] = parameter(settings, samples[index], totalDistance, length, lifetime, now);
-            double neck = settings.neck(ages[index]);
-            widthFactors[index] = grow * (0.35 + 0.65 * neck);
-            alphaFactors[index] = grow * (0.55 + 0.45 * neck);
-         }
       }
 
-      // Density may only fade towards the tail. Past ramp_length the length shape is exactly 1, so
-      // clamping the factor there clamps the final alpha: no curve combination can make an older sample
-      // denser than a newer one, i.e. the smoke can never dissolve and then flash back.
-      if (settings.monotoneFade) {
-         enforceMonotoneFade(alphaFactors, parameters, count);
-      }
+      // 0.21.0: rendering LOD by distance. A one block blob is subpixel a few hundred blocks out, so past
+      // puff_lod_start the blobs are spaced further apart (and drawn correspondingly bigger, so coverage is
+      // unchanged) and the ribbon resamples in longer pieces. Inside puff_lod_start lod is exactly 1, i.e. the
+      // near field is bit for bit what it was before this change.
+      Vec3 tailPoint = positions[count - 1];
+      double cameraDistance = Math.sqrt(tailPoint.distanceToSqr(camera));
+      double lod = lodFactor(settings, cameraDistance);
+      double resampleStep = settings.resampleStep * lod;
 
+      // 0.21.6: tangents / sides only need the positions, so they are built before the gradients — the live
+      // head needs the newest side, and the gradients need the live head's arc (see just below).
       for (int index = 0; index < count; index++) {
          if (index > 0 && samples[index].breakBefore()) {
             tangents[index] = null;
@@ -391,6 +526,64 @@ public final class TrailRenderer {
 
          tangents[index] = tangentAt(samples, positions, index);
          sides[index] = sideFor(tangents[index], positions[index], camera);
+         // 0.20.5: keep the camera facing side of the puff offset here, as doubles: the puff loop must not
+         // build Vec3 objects for six hundred blobs every frame (that was costing more than the drawing)
+         storePuffSide(puffSides, index, tangents[index], positions[index], camera);
+      }
+
+      Live live = computeLive(trail, camera, now, partial, samples, positions, sides, count, settings, lifetime);
+
+      // 0.21.6: "blocks behind the emitter" is measured from the *live* head, not from the newest sample.
+      // On a lagged (aero / smoker) trail the newest sample is one tick of travel behind the head, so using it
+      // as the zero point shifted the whole width / transparency / puff size ramp back by one tick of travel
+      // and — worse — let that shift jump back to zero every time a sample arrived, twenty times a second.
+      double totalDistance = live != null && trail.lagged() ? live.arc : samples[count - 1].cumulativeDistance();
+
+      for (int index = 0; index < count; index++) {
+         ages[index] = Math.max(0.0, now - samples[index].createdAt());
+         if (byLengthGradient) {
+            // 0 at the emitter, 1 at ramp_length blocks behind it, 1 beyond (smooth clamp, no jump).
+            // The exponent shapes the approach: above 1 the first blocks stay a thin faint thread and only
+            // what has fallen further behind thickens, so a fresh trail is pulled out thin and grows from
+            // the back instead of a fully formed cone appearing at once.
+            double behind = Math.max(0.0, totalDistance - samples[index].cumulativeDistance());
+            double u;
+            if (settings.rampTicks > 0.0) {
+               // 0.20.4: the ramp runs on the sample's own AGE, so the plume widens with time instead of with
+               // how far the emitter has dragged it behind itself. A sample is thin when it was just emitted
+               // and reaches full width ramp_ticks later, wherever it happens to be.
+               u = Math.min(1.0, ages[index] / settings.rampTicks);
+            } else {
+               u = Math.min(1.0, behind / ramp);
+            }
+
+            parameters[index] = Math.pow(u, Math.max(0.1, settings.rampExponent));
+            // the tail dissolves: density falls while the smoke spreads (width grows), both smooth
+            double lifeFraction = ages[index] / lifetime;
+            alphaFactors[index] = settings.lifeFade(lifeFraction);
+            // taper: 0 at the generation point, 1 once `taper_length` blocks behind it -> pointed start that
+            // joins the 40 block gradient without a step
+            widthFactors[index] = settings.dissolveWiden(lifeFraction)
+               * settings.taper(behind)
+               * settings.ribbonLump(samples[index].createdAt(), lumpSalt);
+         } else {
+            parameters[index] = parameter(settings, samples[index], totalDistance, length, lifetime, now);
+            double neck = settings.neck(ages[index]);
+            // 0.20.0: a *time* graded plume also spreads while it dissolves (that is what the flare tail
+            // needs). dissolve_spread = 0 keeps this an exact 1.0, so every other profile stays identical.
+            widthFactors[index] = grow
+               * (0.35 + 0.65 * neck)
+               * settings.dissolveWiden(ages[index] / lifetime)
+               * settings.ribbonLump(samples[index].createdAt(), lumpSalt);
+            alphaFactors[index] = grow * (0.55 + 0.45 * neck);
+         }
+      }
+
+      // Density may only fade towards the tail. Past ramp_length the length shape is exactly 1, so
+      // clamping the factor there clamps the final alpha: no curve combination can make an older sample
+      // denser than a newer one, i.e. the smoke can never dissolve and then flash back.
+      if (settings.monotoneFade) {
+         enforceMonotoneFade(alphaFactors, parameters, count);
       }
 
       for (int index = 1; index < count; index++) {
@@ -411,6 +604,16 @@ public final class TrailRenderer {
             continue;
          }
 
+         // 0.21.0: a fully faded tail still costs vertices for something the eye cannot see; the puffs already
+         // skip below alpha 4, the ribbon did not
+         int alphaA = settings.alpha(parameters[index - 1], ages[index - 1], alphaFactors[index - 1] * trail.alphaScale());
+         if (alphaA <= 4) {
+            int alphaB = settings.alpha(parameters[index], ages[index], alphaFactors[index] * trail.alphaScale());
+            if (alphaB <= 4) {
+               continue;
+            }
+         }
+
          emitResampled(
             matrix,
             consumer,
@@ -428,7 +631,7 @@ public final class TrailRenderer {
             alphaFactors[index - 1],
             alphaFactors[index],
             1.0,
-            settings.resampleStep
+            resampleStep
          );
 
          if (settings.secondaryRibbon && distanceSquared <= MAX_SECONDARY_DISTANCE_SQUARED) {
@@ -453,14 +656,54 @@ public final class TrailRenderer {
                   alphaFactors[index - 1],
                   alphaFactors[index],
                   settings.secondaryAlpha,
-                  settings.resampleStep
+                  resampleStep
                );
             }
          }
       }
 
-      renderHead(matrix, consumer, trail, camera, now, partial, samples, positions, sides, parameters, widthFactors, alphaFactors, count);
-      renderPuffs(matrix, consumer, trail, camera, now, samples, positions, sides, parameters, ages, alphaFactors, widthFactors, count, settings);
+      // 0.20.7: the live tip is a *sub tick* sample. The newest sample only arrives once per game tick, so at
+      // flying speed the smoke field used to end up to a full tick of travel behind the aircraft and a whole
+      // band of new blobs appeared at once, twenty times a second - that is the "refreshes in steps" look.
+      // Everything below works on count + 1 slots: slot `count` is the interpolated head, filled a few lines
+      // further down and used by the puffs only (the ribbon has its own head segment, renderHead).
+      // Only profiles that ask for a distance based puff layout take part (puff_step / puff_fade_blocks), so the
+      // missile and flare clouds keep exactly the field they had before this round.
+      int total = count;
+      double headDistance = samples[count - 1].cumulativeDistance();
+      if (live != null && (settings.puffStep > 0.0 || settings.puffFadeBlocks > 0.0)) {
+         Vec3 previous = positions[count - 1];
+         Vec3 tangent = live.tip.subtract(previous);
+         tangent = tangent.lengthSqr() > 1.0E-8 ? tangent.normalize() : tangents[count - 1];
+         positions[count] = live.tip;
+         ages[count] = live.age;
+         parameters[count] = live.parameter;
+         widthFactors[count] = live.widthFactor;
+         alphaFactors[count] = live.alphaFactor;
+         tangents[count] = tangent;
+         sides[count] = sideFor(tangent, live.tip, camera);
+         storePuffSide(puffSides, count, tangent, live.tip, camera);
+         headDistance = live.arc;
+         total = count + 1;
+      }
+
+      double[] behind = new double[total];
+      for (int index = 0; index < count; index++) {
+         behind[index] = Math.max(0.0, headDistance - samples[index].cumulativeDistance());
+      }
+
+      if (total > count) {
+         behind[count] = 0.0;
+      }
+
+      renderHead(matrix, consumer, trail, positions, sides, parameters, widthFactors, alphaFactors, count, live);
+      // the puff loop reads a Sample (own hash seed, break flag), so the live tip gets a synthetic one
+      TrailStore.Sample liveSample = live == null
+         ? null
+         : new TrailStore.Sample(live.tip, Vec3.ZERO, trail.headTime(), false, headDistance);
+      renderPuffs(
+         matrix, consumer, trail, camera, samples, liveSample, positions, puffSides, parameters, ages, alphaFactors, widthFactors, behind, count, total, headDistance, live, lod, settings
+      );
 
       if (override == null) {
          TrailSettings core = trail.settings().core();
@@ -477,32 +720,73 @@ public final class TrailRenderer {
     *
     * <p>Everything is derived from the sample's own hash, so a puff never moves between frames, and its
     * alpha follows the sample's fade, meaning the whole cluster disappears with the configured lifetime.
+    *
+    * <p>0.20.5: the group of one sample is spread along the segment that sample closes, and each puff gets the
+    * age that belongs to its own spot. Before that all puffs of a sample sat on the sample point, so at flying
+    * speed the cloud was a row of clusters one tick of travel apart with nothing in between, and a fresh
+    * cluster popped in at full size twenty times a second - a slideshow. Now the puffs tile the trail
+    * continuously, and {@link TrailSettings#puffFade} fades each one in and out over a few ticks.
     */
    private static void renderPuffs(
       Matrix4f matrix,
       VertexConsumer consumer,
       TrailStore.Trail trail,
       Vec3 camera,
-      double now,
       TrailStore.Sample[] samples,
+      TrailStore.Sample live,
       Vec3[] positions,
-      Vec3[] sides,
+      double[] puffSides,
       double[] parameters,
       double[] ages,
       double[] alphaFactors,
       double[] widthFactors,
+      double[] behind,
       int count,
+      int total,
+      double headDistance,
+      Live liveTip,
+      double lod,
       TrailSettings settings
    ) {
-      if (settings.puffDensity <= 0.0) {
+      if (settings.puffDensity <= 0.0 && settings.puffStep <= 0.0) {
          return;
       }
 
+      double lifetime = Math.max(1.0, trail.lifetimeTicks());
       double maxDistanceSquared = settings.renderDistance * settings.renderDistance;
-      for (int index = 0; index < count; index++) {
-         if (sides[index] == null) {
+      // 0.21.3: 有 puff_step 的 profile（拉烟器）走「按弧长布点」这条路 —— 每颗团子钉在**世界**上固定的一处，
+      // 只随年龄/距离淡入淡出。原来那套是按每个采样段铺一层，段长每 tick 变一次、种子还带进尖端的世界坐标，
+      // 于是尖头那一带每帧都在重新洗牌，跨 tick 还会整段换一套 —— 看起来就是 tick 级的闪动。
+      if (settings.puffStep > 0.0) {
+         renderPuffStations(
+            matrix,
+            consumer,
+            trail,
+            camera,
+            samples,
+            positions,
+            parameters,
+            ages,
+            alphaFactors,
+            widthFactors,
+            count,
+            headDistance,
+            liveTip,
+            lod,
+            settings,
+            lifetime,
+            maxDistanceSquared
+         );
+         return;
+      }
+
+      for (int index = 0; index < total; index++) {
+         if (!hasPuffSide(puffSides, index)) {
             continue;
          }
+
+         // slot `count` is the live tip (see renderTrail), every other slot is a real sample
+         TrailStore.Sample sample = index < count ? samples[index] : live;
 
          Vec3 center = positions[index];
          if (center.distanceToSqr(camera) > maxDistanceSquared) {
@@ -514,52 +798,372 @@ public final class TrailRenderer {
             continue;
          }
 
-         long seed = Double.doubleToLongBits(samples[index].createdAt()) ^ ((long)samples[index].position().x * 0x9E37_79B9_7F4A_7C15L);
-         int puffs = basePuffs(seed, settings.puffDensity);
+         long seed = Double.doubleToLongBits(sample.createdAt()) ^ ((long)sample.position().x * 0x9E37_79B9_7F4A_7C15L);
+         // the segment this sample closes: the oldest sample (or a break) has no predecessor, then the whole
+         // group stays on the sample point as before
+         boolean linked = index > 0 && !sample.breakBefore() && hasPuffSide(puffSides, index - 1);
+         double segment = linked ? center.distanceTo(positions[index - 1]) : 0.0;
+         int puffs = puffCount(settings, seed, segment, lod);
          if (puffs <= 0) {
             continue;
          }
 
-         int color = trail.solidColor() >= 0 ? trail.solidColor() : settings.color(parameters[index]);
-         // a slightly darker tint keeps each blob readable against the ribbon; -1 = same colour
-         int puffColor = settings.puffColor >= 0 ? settings.puffColor : color;
-         Vec3 side = sides[index];
-         // the plume opens up with age: compact right behind the emitter, clouds in the tail. The gradient
-         // parameter is 0 at the emitter and 1 once the sample is ramp_length blocks behind it.
-         double growth = 1.0 + settings.puffSizeGrowth * parameters[index];
-         // a wide ribbon swallows a few absolute blocks of scatter, so optionally spread across its width
-         double halfWidth = settings.width(parameters[index]) * widthFactors[index];
-         double spread = settings.puffSpread * (1.0 + settings.puffSpreadGrowth * parameters[index])
-            + settings.puffWidthFraction * halfWidth;
-         double sizeFloor = settings.puffSizeFraction * halfWidth;
+         // 0.20.0: low frequency lumpiness — a whole group of neighbouring blobs reads big or small, which is
+         // what makes the silhouette uneven instead of a smooth tube with per-puff white noise on it
+         double clump = 1.0 + settings.puffClump * (2.0 * unit(mix(seed * 0x27D4_EB2DL)) - 1.0);
          // a two block puff is sub pixel at 800 blocks: grow the far ones so the smoke survives at range
          double distance = Math.sqrt(center.distanceToSqr(camera));
          double rangeScale = 1.0;
          if (settings.puffDistanceScale > 0.0 && distance > settings.puffDistanceMin) {
             rangeScale = Math.min(settings.puffDistanceScaleMax, 1.0 + (distance - settings.puffDistanceMin) * settings.puffDistanceScale);
          }
+
+         double fromX = linked ? positions[index - 1].x : center.x;
+         double fromY = linked ? positions[index - 1].y : center.y;
+         double fromZ = linked ? positions[index - 1].z : center.z;
+         double fromAge = linked ? ages[index - 1] : ages[index];
+         double fromParameter = linked ? parameters[index - 1] : parameters[index];
+         double fromWidth = linked ? widthFactors[index - 1] : widthFactors[index];
+         double fromAlphaFactor = linked ? alphaFactors[index - 1] : alphaFactors[index];
+         // 0.20.7: where this segment sits relative to the live tip, in blocks (0 at the tip). The birth fade
+         // of a blob can be driven by this distance instead of the clock, see TrailSettings.puffFade
+         double fromBehind = index > 0 ? behind[index - 1] : behind[index];
+         double sideX = puffSides[index * 3];
+         double sideY = puffSides[index * 3 + 1];
+         double sideZ = puffSides[index * 3 + 2];
+
          for (int puff = 0; puff < puffs; puff++) {
             long puffSeed = mix(seed + puff * 0x9E37_79B9L);
-            double alongOffset = unit(puffSeed) * spread - spread * 0.5;
+            // where along the segment this blob belongs: the group tiles it, so consecutive samples fill the
+            // gaps between each other instead of stacking on their own point
+            double along = (puff + 0.5) / puffs + (unit(puffSeed) - 0.5) * (0.6 / puffs);
+            along = Math.max(0.0, Math.min(1.0, along));
+            double puffAge = fromAge + (ages[index] - fromAge) * along;
+            double parameter = fromParameter + (parameters[index] - fromParameter) * along;
+            double widthFactor = fromWidth + (widthFactors[index] - fromWidth) * along;
+            double alphaFactor = fromAlphaFactor + (alphaFactors[index] - fromAlphaFactor) * along;
+            double lifeFraction = Math.max(0.0, Math.min(1.0, puffAge / lifetime));
+
+            int color = trail.solidColor() >= 0 ? trail.solidColor() : settings.color(parameter);
+            // a slightly darker tint keeps each blob readable against the ribbon; -1 = same colour
+            int puffColor = settings.puffColor >= 0 ? settings.puffColor : color;
+            // 0.20.0: the tail also drifts in colour while it dissolves (only when dissolve_mix > 0)
+            puffColor = settings.dissolveTint(puffColor, lifeFraction);
+            // 0.20.1: same dimming as the ribbon (1.0 = untouched, so only the aero profile changes)
+            puffColor = settings.dim(puffColor);
+            // the plume opens up with age: fresh samples stay compact, old ones are clouds
+            double growth = 1.0 + settings.puffSizeGrowth * parameter;
+            // 0.20.0: puffs swell while they dissolve (puff_dissolve_growth 2.0 = up to 3x at the very end)
+            growth *= settings.puffDissolveWiden(lifeFraction);
+            double halfWidth = settings.width(parameter) * widthFactor;
+            double spread = settings.puffSpread * (1.0 + settings.puffSpreadGrowth * parameter)
+               + settings.puffWidthFraction * halfWidth;
+            double sizeFloor = settings.puffSizeFraction * halfWidth;
+            double alongOffset = unit(mix(puffSeed * 11L)) * spread - spread * 0.5;
             double lateralOffset = unit(mix(puffSeed)) * spread - spread * 0.5;
             double verticalOffset = unit(mix(puffSeed * 31L)) * spread * 0.7 - spread * 0.35;
-            double size = (settings.puffSizeMin + unit(mix(puffSeed * 17L)) * (settings.puffSizeMax - settings.puffSizeMin)) * growth
-               + sizeFloor * (0.6 + 0.8 * unit(mix(puffSeed * 53L)));
-            size *= rangeScale;
-            int puffAlpha = (int)Math.round(alpha * settings.puffAlpha * (0.55 + 0.45 * unit(mix(puffSeed * 7919L))));
+            double jitter = 1.0 + settings.puffSizeJitter * (2.0 * unit(mix(puffSeed * 0x9E37_79B1L)) - 1.0);
+            // 0.20.5: the envelope also grows the blob in, so it cannot appear as a finished disc
+            // 0.20.7: and the fade in can be measured in blocks behind the tip (puff_fade_blocks), which is what
+            // keeps the smoke right behind the emitter at any speed instead of a few ticks of travel behind it
+            double behindAt = fromBehind + (behind[index] - fromBehind) * along;
+            double fade = settings.puffFade(puffAge, lifetime, behindAt);
+            if (fade <= 0.0) {
+               continue;
+            }
+
+            double size = ((settings.puffSizeMin + unit(mix(puffSeed * 17L)) * (settings.puffSizeMax - settings.puffSizeMin)) * growth
+               + sizeFloor * (0.6 + 0.8 * unit(mix(puffSeed * 53L)))) * clump * jitter;
+            // 0.21.0: at range a blob is drawn bigger while there are fewer of them, so coverage is preserved
+            int puffAlpha = (int)Math.round(settings.alpha(parameter, puffAge, alphaFactor * trail.alphaScale())
+               * settings.puffAlpha * (0.55 + 0.45 * unit(mix(puffSeed * 7919L))) * fade);
             if (puffAlpha <= 3) {
                continue;
             }
 
-            Vec3 at = center
-               .add(side.scale(lateralOffset))
-               .add(0.0, alongOffset + verticalOffset, 0.0);
             // a wedge fan, not a quad: the rim fades to nothing, so a plume has no square edges
-            puffBlob(matrix, consumer, at, camera, size, puffColor, Math.min(255, puffAlpha));
+            // 0.20.8: the fan itself is deformed per blob (puff_shape), seeded so it never jitters between frames
+            puffBlob(
+               matrix,
+               consumer,
+               fromX + (center.x - fromX) * along + sideX * lateralOffset,
+               fromY + (center.y - fromY) * along + sideY * lateralOffset + alongOffset + verticalOffset,
+               fromZ + (center.z - fromZ) * along + sideZ * lateralOffset,
+               camera,
+               size,
+               puffColor,
+               Math.min(255, puffAlpha),
+               puffSeed,
+               settings.puffShape
+            );
          }
       }
    }
 
+   /**
+    * 0.21.3: the puff field of a distance stepped profile ({@code puff_step} &gt; 0), laid out on a FIXED arc grid.
+    *
+    * <p>Why not per sample segments (0.20.5 .. 0.21.2 did that): a segment's length is only known once its sample
+    * arrives, the blob count is {@code round(length / step)}, and the blobs are spread by {@code (index + 0.5) /
+    * count}. So every new sample re-laid out that whole group, and the live head band - whose length grows from
+    * zero to one tick of travel - re-shuffled its blobs on every single frame (its hash seed even carried the
+    * moving tip position). At 17 blocks per tick that reads as a boiling head that blinks once per tick, and no
+    * amount of tip smoothing can hide it.
+    *
+    * <p>Now a blob belongs to station {@code k} at arc {@code (k + 0.5) * puff_step} from the start of the ribbon:
+    * its position, shape seed, size, offsets and lumpiness never change for the life of the ribbon - only its
+    * distance behind the live tip does, i.e. only its fade. Stations appear at the head already faded out, and a
+    * tick boundary does not move a single existing station: the cloud is static, the trail grows through it.
+    *
+    * <p>Distance LOD thins the grid by SKIPPING stations (every 2nd / 3rd ...) instead of moving them, so the
+    * survivors stay exactly where they are; the size gets the same {@code 1 + (n-1) * 0.35} boost the segment
+    * path used for range blobs, which keeps the coverage.
+    */
+   private static void renderPuffStations(
+      Matrix4f matrix,
+      VertexConsumer consumer,
+      TrailStore.Trail trail,
+      Vec3 camera,
+      TrailStore.Sample[] samples,
+      Vec3[] positions,
+      double[] parameters,
+      double[] ages,
+      double[] alphaFactors,
+      double[] widthFactors,
+      int count,
+      double headDistance,
+      Live live,
+      double lod,
+      TrailSettings settings,
+      double lifetime,
+      double maxDistanceSquared
+   ) {
+      double step = Math.max(1.0E-3, settings.puffStep);
+      int stride = Math.max(1, (int)Math.round(Math.max(1.0, lod)));
+      double sizeBoost = 1.0 + (stride - 1) * 0.35;
+      double tailArc = Math.max(0.0, samples[0].cumulativeDistance());
+      long baseSeed = trail.key() * 0x9E37_79B9_7F4A_7C15L;
+      int segment = count - 1;
+      int drawn = 0;
+      lastStations = 0;
+      lastArcCount = 0;
+      lastStationFrom = Double.NaN;
+      lastStationTo = Double.NaN;
+      lastStationHead = headDistance;
+      lastStationTail = tailArc;
+      // walk from the head backwards, so a very long plume loses its oldest (almost invisible) blobs, not the head
+      for (long station = (long)Math.floor(headDistance / step); station >= 0L; station--) {
+         double arc = ((double)station + 0.5) * step;
+         if (arc <= tailArc) {
+            break;
+         }
+
+         if (stride > 1 && station % (long)stride != 0L) {
+            continue;
+         }
+
+         while (segment > 1 && samples[segment - 1].cumulativeDistance() > arc) {
+            segment--;
+         }
+
+         Vec3 previous;
+         Vec3 next;
+         double from;
+         double to;
+         double age;
+         double parameter;
+         double widthFactor;
+         double alphaFactor;
+         if (arc > samples[count - 1].cumulativeDistance()) {
+            // the live band between the newest sample and the tip: interpolated exactly like the ribbon head
+            if (live == null) {
+               continue;
+            }
+
+            from = samples[count - 1].cumulativeDistance();
+            to = headDistance;
+            previous = positions[count - 1];
+            next = live.tip;
+            age = live.age;
+            parameter = live.parameter;
+            widthFactor = live.widthFactor;
+            alphaFactor = live.alphaFactor;
+         } else {
+            if (segment < 1 || segment >= count || samples[segment].breakBefore()) {
+               continue;
+            }
+
+            from = samples[segment - 1].cumulativeDistance();
+            to = samples[segment].cumulativeDistance();
+            previous = positions[segment - 1];
+            next = positions[segment];
+            age = ages[segment];
+            parameter = parameters[segment];
+            widthFactor = widthFactors[segment];
+            alphaFactor = alphaFactors[segment];
+         }
+
+         if (to - from <= 1.0E-9) {
+            continue;
+         }
+
+         double along = Math.max(0.0, Math.min(1.0, (arc - from) / (to - from)));
+         double x = previous.x + (next.x - previous.x) * along;
+         double y = previous.y + (next.y - previous.y) * along;
+         double z = previous.z + (next.z - previous.z) * along;
+         double dx = x - camera.x;
+         double dy = y - camera.y;
+         double dz = z - camera.z;
+         if (dx * dx + dy * dy + dz * dz > maxDistanceSquared) {
+            continue;
+         }
+
+         double behind = headDistance - arc;
+         double fade = settings.puffFade(age, lifetime, behind);
+         if (fade <= 0.0) {
+            continue;
+         }
+
+         // one blob per station: everything about it comes from the station index, so it keeps its identity for life
+         long seed = mix(baseSeed + station * 0x9E37_79B9L);
+         double lifeFraction = Math.max(0.0, Math.min(1.0, age / lifetime));
+         int color = trail.solidColor() >= 0 ? trail.solidColor() : settings.color(parameter);
+         int puffColor = settings.puffColor >= 0 ? settings.puffColor : color;
+         puffColor = settings.dissolveTint(puffColor, lifeFraction);
+         puffColor = settings.dim(puffColor);
+         double growth = (1.0 + settings.puffSizeGrowth * parameter) * settings.puffDissolveWiden(lifeFraction);
+         // low frequency lumpiness: four neighbouring stations read big or small together
+         double clump = 1.0 + settings.puffClump * (2.0 * unit(mix(baseSeed + station / 4L * 0x27D4_EB2DL)) - 1.0);
+         double halfWidth = settings.width(parameter) * widthFactor;
+         double spread = settings.puffSpread * (1.0 + settings.puffSpreadGrowth * parameter)
+            + settings.puffWidthFraction * halfWidth;
+         double sizeFloor = settings.puffSizeFraction * halfWidth;
+         double alongOffset = unit(mix(seed * 11L)) * spread - spread * 0.5;
+         double lateralOffset = unit(mix(seed)) * spread - spread * 0.5;
+         double verticalOffset = unit(mix(seed * 31L)) * spread * 0.7 - spread * 0.35;
+         double jitter = 1.0 + settings.puffSizeJitter * (2.0 * unit(mix(seed * 0x9E37_79B1L)) - 1.0);
+         // 0.21.5: 出生时只允许最小尺寸；带宽随「粗度」一起打开（puff_size_band = 1 时 0.45 → 0.45..3.0）
+         double band = settings.puffSizeMin
+            + unit(mix(seed * 17L)) * (settings.puffSizeMax - settings.puffSizeMin) * settings.puffSizeBandFactor(parameter);
+         double size = (band * growth
+            + sizeFloor * (0.6 + 0.8 * unit(mix(seed * 53L)))) * clump * jitter * sizeBoost;
+         int puffAlpha = (int)Math.round(settings.alpha(parameter, age, alphaFactor * trail.alphaScale())
+            * settings.puffAlpha * (0.55 + 0.45 * unit(mix(seed * 7919L))) * fade);
+         if (puffAlpha <= 3) {
+            continue;
+         }
+
+         Vec3 direction = next.subtract(previous);
+         Vec3 side = direction.lengthSqr() > 1.0E-8 ? sideFor(direction.normalize(), new Vec3(x, y, z), camera) : null;
+         double sideX = side == null ? 0.0 : side.x;
+         double sideY = side == null ? 0.0 : side.y;
+         double sideZ = side == null ? 0.0 : side.z;
+         puffBlob(
+            matrix,
+            consumer,
+            x + sideX * lateralOffset,
+            y + sideY * lateralOffset + alongOffset + verticalOffset,
+            z + sideZ * lateralOffset,
+            camera,
+            size,
+            puffColor,
+            Math.min(255, puffAlpha),
+            seed,
+            settings.puffShape
+         );
+
+         // 0.21.11 小型团状烟：一部分站位再冒一颗小球，把烟堆的「颗粒感」补上（大团子负责体积，小球负责细节）。
+         // 只在近场加（stride == 1，即 puff_lod_start 以内）：远处的站位数量正比于整条烟柱长度，近场最多
+         // puff_lod_start / puff_step ≈ 300 站位，所以最坏情况也就多 300 颗球（≈1.4 万顶点），远场一个顶点都不多。
+         if (settings.puffSmallChance > 0.0 && stride == 1) {
+            long smallSeed = mix(seed ^ 0x5DEECE66DL);
+            if (unit(mix(smallSeed * 61L)) < settings.puffSmallChance) {
+               double smallSpread = spread * 0.55;
+               double smallLateral = unit(mix(smallSeed)) * smallSpread - smallSpread * 0.5;
+               double smallAlong = unit(mix(smallSeed * 11L)) * smallSpread - smallSpread * 0.5;
+               double smallVertical = unit(mix(smallSeed * 31L)) * smallSpread * 0.7 - smallSpread * 0.35;
+               double smallJitter = 1.0 + settings.puffSizeJitter * (2.0 * unit(mix(smallSeed * 0x9E37_79B1L)) - 1.0);
+               double smallSize = settings.puffSmallSize
+                  * (0.8 + 0.4 * unit(mix(smallSeed * 17L)))
+                  * settings.puffDissolveWiden(lifeFraction)
+                  * clump
+                  * smallJitter
+                  * sizeBoost;
+               int smallAlpha = (int)Math.round(puffAlpha * (0.7 + 0.3 * unit(mix(smallSeed * 7919L))));
+               if (smallAlpha > 3) {
+                  puffBlob(
+                     matrix,
+                     consumer,
+                     x + sideX * smallLateral,
+                     y + sideY * smallLateral + smallAlong + smallVertical,
+                     z + sideZ * smallLateral,
+                     camera,
+                     smallSize,
+                     puffColor,
+                     Math.min(255, smallAlpha),
+                     smallSeed,
+                     settings.puffShape
+                  );
+               }
+            }
+         }
+
+         if (++drawn >= MAX_PUFF_STATIONS) {
+            break;
+         }
+
+         lastStationFrom = Double.isNaN(lastStationFrom) ? arc : Math.min(lastStationFrom, arc);
+         lastStationTo = Double.isNaN(lastStationTo) ? arc : Math.max(lastStationTo, arc);
+         if (lastArcCount < lastArcs.length) {
+            lastArcs[lastArcCount++] = arc;
+         }
+      }
+
+      lastStations = drawn;
+   }
+
+   /** 0.20.5: packs the camera facing side of one puff offset (zero length = no side, puffs skipped). */
+   private static void storePuffSide(double[] target, int index, Vec3 tangent, Vec3 position, Vec3 camera) {      Vec3 side = sideFor(tangent, position, camera);
+      target[index * 3] = side == null ? 0.0 : side.x;
+      target[index * 3 + 1] = side == null ? 0.0 : side.y;
+      target[index * 3 + 2] = side == null ? 0.0 : side.z;
+   }
+
+   private static boolean hasPuffSide(double[] packed, int index) {
+      int base = index * 3;
+      return packed[base] != 0.0 || packed[base + 1] != 0.0 || packed[base + 2] != 0.0;
+   }
+   /**
+    * 0.20.5: how many blobs this segment gets.
+    *
+    * <p>{@code puff_step} (blocks per group) makes the count follow the DISTANCE, so a fast emitter does not
+    * stretch the same three blobs over ten blocks and leave holes. 0.20.7 raised the per segment cap from 8 to
+    * {@link #MAX_PUFFS_PER_SEGMENT}: with a step of 0.26 blocks a five block tick already needs nineteen blobs,
+    * and the cap is only there so a teleporting trail cannot explode the vertex count.
+    */
+   private static int puffCount(TrailSettings settings, long seed, double segment, double lod) {
+      if (settings.puffStep > 0.0 && segment > 0.0) {
+         // 0.21.0: at range the blobs are spaced further apart (and drawn bigger), so the vertex count falls
+         double step = Math.max(1.0E-3, settings.puffStep * Math.max(1.0, lod));
+         return Math.max(1, Math.min(MAX_PUFFS_PER_SEGMENT, (int)Math.round(segment / step)));
+      }
+
+      return basePuffs(seed, settings.puffDensity);
+   }
+   /**
+    * 0.21.0: geometry thinning factor for a trail this far from the camera (1.0 up close, up to 6 at range).
+    *
+    * <p>Only the invisible part is dropped: past puff_lod_start a blob is a couple of pixels, so the same coverage
+    * needs far fewer, slightly bigger blobs. The ribbon resamples in longer pieces for the same reason.
+    */
+   private static double lodFactor(TrailSettings settings, double distance) {
+      if (settings.puffLodStart <= 0.0 || distance <= settings.puffLodStart) {
+         return 1.0;
+      }
+
+      double span = Math.max(64.0, settings.puffLodStart);
+      return Math.min(6.0, 1.0 + (distance - settings.puffLodStart) / span);
+   }
    private static int basePuffs(long seed, double density) {
       double value = unit(seed) * Math.max(0.0, density);
       int whole = (int)Math.floor(density);
@@ -608,9 +1212,99 @@ public final class TrailRenderer {
       }
    }
 
-   private static void renderHead(
-      Matrix4f matrix,
-      VertexConsumer consumer,
+   /** 0.20.7: the sub tick head of a ribbon: where the generator is right now, plus the factors that belong there. */
+   private static final class Live {
+      final Vec3 tip;
+      final double age;
+      final double parameter;
+      final double widthFactor;
+      final double alphaFactor;
+      /** 0.21.6: arc length of the ribbon up to the tip, i.e. the zero point of "blocks behind the emitter". */
+      final double arc;
+
+      Live(Vec3 tip, double age, double parameter, double widthFactor, double alphaFactor, double arc) {
+         this.tip = tip;
+         this.age = age;
+         this.parameter = parameter;
+         this.widthFactor = widthFactor;
+         this.alphaFactor = alphaFactor;
+         this.arc = arc;
+      }
+   }
+
+   /**
+    * 0.21.2：尖端贴住发生器的那条路 —— 每帧用 {@code renderPose(partialTick)} 现算，不再靠速度外推。
+    *
+    * <p>照抄 Create: Flight Control 自己的做法（反编译的 {@code AerodynamicTrailMesh.build}）：
+    * <pre>
+    * if (candidate.live) {
+    *    trail.body.renderPose(partial).transformPosition(trail.localEmitter, this.head);
+    *    double extension = this.head.distance(last.position);
+    *    if (extension &gt; 0.001 &amp;&amp; extension &lt; 64.0) { ... 把 head 作为一个 station 补上去 }
+    * }
+    * </pre>
+    * 它的事件采样也是每 tick 一个点，但**画出来的尖端**是「按 partialTick 插值后的位姿」变换出来的点，
+    * 所以 5 格/tick 还是 17 格/tick 都一样：尖端每帧正好落在发生器上，沿一条连续轨迹移动。
+    * 我们原来用「最新采样 + 平滑速度 × frac」，速度和方向一有误差，高速下就是一跳一跳。
+    *
+    * @param base 最新一个采样的世界位置（只为判断「体没了 / 传送了」：差 64 格以上就不贴）
+    * @return 尖端世界坐标；null = 这条带子没挂物理体，或位姿取不到（调用方退回速度外推）
+    */
+   static Vec3 gluedHead(TrailStore.Trail trail, Vec3 base, float partial) {
+      Object body = trail.headBody();
+      double[] local = trail.headLocal();
+      if (body == null || local == null || base == null) {
+         return null;
+      }
+
+      // 速度门关了 / 发生器不再产烟：立刻松手，让尖端走「收尖」那条老路，否则会一直挂在最后的位姿上
+      if (!trail.headLive()) {
+         return null;
+      }
+
+      Object pose = SableSubLevels.renderPose(body, partial);
+      if (pose == null) {
+         return null;
+      }
+
+      double[] point = new double[3];
+      if (!SableSubLevels.transformPoint(pose, local[0], local[1], local[2], point)) {
+         return null;
+      }
+
+      Vec3 tip = new Vec3(point[0], point[1], point[2]);
+      double offset = trail.headLocalOffset();
+      double[] dirLocal = trail.headLocalDir();
+      if (offset != 0.0 && dirLocal != null) {
+         // 变换 local+dir 再和 local 相减求世界方向：只用到 transformPosition 一个方法，
+         // 不依赖位姿对象有没有 transformDirection，写成什么朝向都不会算错
+         // 0.21.10：offset 允许为负（烟从发生器前面起），同一个式子：tip = 发生器点 − 方向 × offset
+         double[] ahead = new double[3];
+         if (SableSubLevels.transformPoint(
+            pose, local[0] + dirLocal[0], local[1] + dirLocal[1], local[2] + dirLocal[2], ahead
+         )) {
+            Vec3 direction = new Vec3(ahead[0] - point[0], ahead[1] - point[1], ahead[2] - point[2]);
+            if (direction.lengthSqr() > 1.0E-6) {
+               tip = tip.subtract(direction.normalize().scale(offset));
+            }
+         }
+      }
+
+      // 体被移走 / 传送时不要把烟拖到几公里外（飞控那边也是同一个 64 格的门）
+      return tip.distanceTo(base) > 64.0 ? null : tip;
+   }
+
+   /**
+    * Works out the piece between the newest sample and the emitter's live position.
+    *
+    * <p>A projectile entity is taken from its own interpolated position (exactly where it is rendered),
+    * a block emitter from its last tick's motion. Either way the tip is glued to the generator on every frame,
+    * which is what removes the flickering, one tick late tip.
+    *
+    * <p>0.20.7: the same value is also handed to the puff field, so the smoke reaches the generator instead of
+    * stopping one tick of travel behind it (see the sub tick block in renderTrail).
+    */
+   private static Live computeLive(
       TrailStore.Trail trail,
       Vec3 camera,
       double now,
@@ -618,23 +1312,22 @@ public final class TrailRenderer {
       TrailStore.Sample[] samples,
       Vec3[] positions,
       Vec3[] sides,
-      double[] parameters,
-      double[] widthFactors,
-      double[] alphaFactors,
-      int count
+      int count,
+      TrailSettings settings,
+      double lifetime
    ) {
       if (count < 1) {
-         return;
+         return null;
       }
 
       TrailStore.Sample last = samples[count - 1];
       if (last.breakBefore() || sides[count - 1] == null) {
-         return;
+         return null;
       }
 
       Vec3 head = trail.headPosition();
       if (head == null) {
-         return;
+         return null;
       }
 
       // Ticks since the emitter position was captured. The sample time is tick + phase, not the tick
@@ -648,7 +1341,7 @@ public final class TrailRenderer {
       double retract = Math.max(0.5, TrailConfig.tipRetractTicks());
       double sinceTick = now - (double)trail.headTick();
       if (sinceTick > 1.0 + retract) {
-         return;
+         return null;
       }
 
       // No sample arrived for this game tick -> the emitter is no longer producing, retract smoothly. In the
@@ -666,8 +1359,12 @@ public final class TrailRenderer {
 
       Vec3 base = positions[count - 1];
       Vec3 tip;
+      // 0.21.2: 挂在物理体上的发生器（气动 / 拉烟）尖端按这一帧的位姿现算，和飞控自己那条尾迹同一套做法
+      Vec3 glued = gluedHead(trail, base, partial);
       Entity emitter = trail.emitter();
-      if (emitter != null && !emitter.isRemoved()) {
+      if (glued != null) {
+         tip = glued;
+      } else if (emitter != null && !emitter.isRemoved()) {
          // exact same interpolation the entity renderer uses, so the tip sits on the projectile
          tip = new Vec3(
             Mth.lerp(partial, emitter.xOld, emitter.getX()),
@@ -677,12 +1374,12 @@ public final class TrailRenderer {
       } else {
          Vec3 velocity = trail.headReachVelocity();
          if (velocity == null) {
-            return;
+            return null;
          }
 
          double speed = velocity.length();
          if (speed < 1.0E-4) {
-            return;
+            return null;
          }
 
          // reach = travel implied by the filtered velocity, scaled below 1.0 so the tip always stays at or
@@ -691,14 +1388,32 @@ public final class TrailRenderer {
          tip = head.add(velocity.normalize().scale(reach));
       }
 
+      // 0.20.9: the raw target lands in jumps (the generator is sampled once per tick and its pose only advances at
+      // the body's own rate), so the drawn tip is a critically damped follower of it: it keeps gliding across a jump
+      // and rides a constant motion with no lag at all. 0 = off (the tip is exactly the raw target).
+      // 0.21.2: 贴附住的 tip（glued）本身已经是连续的，再套一层弹簧只会引入滞后，所以那里用 tau = 0。
+      double tau = glued != null ? 0.0 : TrailConfig.tipSmoothTicks() / 20.0;
+      if (tau > 0.0) {
+         Vec3 feed = trail.headReachVelocity();
+         tip = trail.smoothTip(tip, feed == null ? null : feed.scale(20.0), tau, System.nanoTime());
+         // never let the glide put the tip behind the newest sample: keep a small segment forward of it
+         if (count >= 2) {
+            Vec3 step = positions[count - 1].subtract(positions[count - 2]);
+            if (step.lengthSqr() > 1.0E-8) {
+               Vec3 forward = step.normalize();
+               if (tip.subtract(base).dot(forward) < 0.05) {
+                  tip = base.add(forward.scale(0.05));
+               }
+            }
+         }
+      }
       double distance = base.distanceTo(tip);
       if (distance < 1.0E-4 || distance > 96.0) {
-         return;
+         return null;
       }
 
-      TrailSettings settings = trail.settings();
       if (tip.distanceToSqr(camera) > settings.renderDistance * settings.renderDistance) {
-         return;
+         return null;
       }
 
       double tipAge = Math.min(1.0, lateness);
@@ -712,24 +1427,98 @@ public final class TrailRenderer {
          : 0.35 + 0.65 * settings.neck(tipAge);
       double alphaFactor = byLengthGradient ? settings.lifeFade(tipLife) : 0.55 + 0.45 * settings.neck(tipAge);
       double grow = byLengthGradient ? 1.0 : trail.grow(now);
+      // the blobs at the tip use the very start of the gradient (u = 0 for a length graded profile). A time
+      // graded profile only asks for the age of the newest sample, which is what parameter() returns there.
+      double parameter = byLengthGradient
+         ? 0.0
+         : Math.max(0.0, Math.min(1.0, Math.max(0.0, now - last.createdAt()) / Math.max(1.0, lifetime)));
+      // 0.21.6: the arc of the tip, measured along the same polyline the ribbon uses. This is the zero point
+      // every "blocks behind the emitter" gradient is measured from - the newest sample is NOT that point.
+      double arc = samples[count - 1].cumulativeDistance() + distance;
+      return new Live(tip, tipAge, parameter, grow * factor, grow * alphaFactor, arc);
+   }
+
+   /**
+    * Draws the ribbon piece between the newest sample and the live tip (zero width at the nose, as before).
+    *
+    * <p>0.21.6: on a lagged trail (aero / smoker) the newest sample sits one tick of travel <em>behind</em> the
+    * tip, and this piece is what grows back into that gap, so it has to start at the ribbon's own width.
+    * Forcing both ends to the tip's width factor made the whole quad degenerate for any profile with a
+    * non zero {@code taper_length} (the aero profile has 2 blocks), i.e. invisible - the ribbon's front then
+    * stayed on the newest sample and jumped one tick of travel at a time. Time graded profiles (missile, flare)
+    * keep exactly the shape they had.
+    */
+   private static void renderHead(
+      Matrix4f matrix,
+      VertexConsumer consumer,
+      TrailStore.Trail trail,
+      Vec3[] positions,
+      Vec3[] sides,
+      double[] parameters,
+      double[] widthFactors,
+      double[] alphaFactors,
+      int count,
+      Live live
+   ) {
+      if (live == null) {
+         return;
+      }
+
+      boolean fromSample = trail.lagged();
       emit(
          matrix,
          consumer,
          trail,
-         base,
-         tip,
+         positions[count - 1],
+         live.tip,
          sides[count - 1],
          sides[count - 1],
          parameters[count - 1],
-         parameters[count - 1],
-         tipAge,
-         tipAge,
-         grow * factor,
-         grow * factor,
-         grow * alphaFactor,
-         grow * alphaFactor,
+         fromSample ? live.parameter : parameters[count - 1],
+         live.age,
+         live.age,
+         fromSample ? widthFactors[count - 1] : live.widthFactor,
+         live.widthFactor,
+         fromSample ? alphaFactors[count - 1] : live.alphaFactor,
+         live.alphaFactor,
          1.0
       );
+   }
+
+   /**
+    * Draws only the head piece of a trail, straight from the trail (the way the regression tests measure the tip).
+    *
+    * <p>Same result as the pair renderTrail uses: work out the live tip, then draw the one segment from the newest
+    * sample to it.
+    */
+   private static void renderHead(
+      Matrix4f matrix,
+      VertexConsumer consumer,
+      TrailStore.Trail trail,
+      Vec3 camera,
+      double now,
+      float partial,
+      TrailStore.Sample[] samples,
+      Vec3[] positions,
+      Vec3[] sides,
+      double[] parameters,
+      double[] widthFactors,
+      double[] alphaFactors,
+      int count
+   ) {
+      Live live = computeLive(
+         trail,
+         camera,
+         now,
+         partial,
+         samples,
+         positions,
+         sides,
+         count,
+         trail.settings(),
+         Math.max(1.0, trail.lifetimeTicks())
+      );
+      renderHead(matrix, consumer, trail, positions, sides, parameters, widthFactors, alphaFactors, count, live);
    }
 
    private static double smoothstep(double edge0, double edge1, double value) {
@@ -901,8 +1690,17 @@ public final class TrailRenderer {
       Vec3 endRight = end.add(endOffset);
       int startColor = trail.solidColor() >= 0 ? trail.solidColor() : settings.color(startT);
       int endColor = trail.solidColor() >= 0 ? trail.solidColor() : settings.color(endT);
-      int startAlpha = settings.alpha(startT, startAge, startAlphaFactor * alphaScale * trail.alphaScale());
-      int endAlpha = settings.alpha(endT, endAge, endAlphaFactor * alphaScale * trail.alphaScale());
+      // 0.20.0: the ribbon drifts in colour while it dissolves, same rule as the puffs (0 = untouched)
+      startColor = settings.dissolveTint(startColor, startT);
+      endColor = settings.dissolveTint(endColor, endT);
+      // 0.20.1: an unlit ribbon at full white reads as a light source; the aero profile dims itself here
+      startColor = settings.dim(startColor);
+      endColor = settings.dim(endColor);
+      // 0.20.4: ribbon_alpha scales the band only (the puffs take their alpha from the profile value, not from
+      // here), so a smoker can leave the puffs as the visible trail and keep the band as a hint. 1.0 = unchanged.
+      double ribbonScale = alphaScale * trail.alphaScale() * settings.ribbonAlpha;
+      int startAlpha = settings.alpha(startT, startAge, startAlphaFactor * ribbonScale);
+      int endAlpha = settings.alpha(endT, endAge, endAlphaFactor * ribbonScale);
 
       // edges are fully transparent, the centre line carries the opacity: that is what makes it soft
       quad(matrix, consumer, startLeft, startColor, 0, start, startColor, startAlpha, end, endColor, endAlpha, endLeft, endColor, 0);
